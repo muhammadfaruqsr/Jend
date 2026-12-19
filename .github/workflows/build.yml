@@ -1,0 +1,301 @@
+name: build-apk
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Buat proyek Flutter dan tulis kode JEND
+        run: |
+          flutter create --org id.jend --project-name jend_finance --platforms=android app
+          rm -f app/test/widget_test.dart
+          mkdir -p app/lib app/test app/android/app/src/main/kotlin/id/jend/jend_finance
+          cat > app/pubspec.yaml <<'JEND_EOF_0'
+          name: jend_finance
+          description: JEND FINANCE v0.1 penangkap notifikasi
+          publish_to: none
+          version: 0.1.0+1
+          environment:
+            sdk: '>=3.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+          flutter:
+            uses-material-design: true
+          JEND_EOF_0
+          cat > app/lib/mask.dart <<'JEND_EOF_1'
+          // shortcut: hanya menyamarkan angka >= 9 digit (rekening/HP/meter); nominal tanpa titik di bawah 100 juta aman.
+          String maskDigits(String s) => s.replaceAllMapped(RegExp(r'\d{9,}'), (m) {
+                final d = m[0]!;
+                return d.substring(0, 2) + '*' * (d.length - 4) + d.substring(d.length - 2);
+              });
+          JEND_EOF_1
+          cat > app/test/mask_test.dart <<'JEND_EOF_2'
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:jend_finance/mask.dart';
+
+          void main() {
+            test('angka panjang disamarkan, nominal tetap', () {
+              expect(maskDigits('PLN 32008802111 Rp1.500.000'), 'PLN 32*******11 Rp1.500.000');
+              expect(maskDigits('no 123 Rp1500000'), 'no 123 Rp1500000');
+            });
+          }
+          JEND_EOF_2
+          cat > app/lib/main.dart <<'JEND_EOF_3'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'mask.dart';
+
+          const _ch = MethodChannel('jend/notif');
+
+          void main() => runApp(const JendApp());
+
+          class JendApp extends StatelessWidget {
+            const JendApp({super.key});
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+                  title: 'JEND',
+                  debugShowCheckedModeBanner: false,
+                  theme: ThemeData(
+                    useMaterial3: true,
+                    colorSchemeSeed: const Color(0xFFF9DB68),
+                    scaffoldBackgroundColor: const Color(0xFFF8F5ED),
+                  ),
+                  home: const Home(),
+                );
+          }
+
+          class Home extends StatefulWidget {
+            const Home({super.key});
+            @override
+            State<Home> createState() => _HomeState();
+          }
+
+          class _HomeState extends State<Home> with WidgetsBindingObserver {
+            List<Map> rows = [];
+            List<String> seen = [];
+            bool on = false;
+
+            @override
+            void initState() {
+              super.initState();
+              WidgetsBinding.instance.addObserver(this);
+              load();
+            }
+
+            @override
+            void dispose() {
+              WidgetsBinding.instance.removeObserver(this);
+              super.dispose();
+            }
+
+            @override
+            void didChangeAppLifecycleState(AppLifecycleState s) {
+              if (s == AppLifecycleState.resumed) load();
+            }
+
+            Future<void> load() async {
+              final e = await _ch.invokeMethod<bool>('enabled') ?? false;
+              final r = await _ch.invokeListMethod<Map>('list') ?? [];
+              final s = await _ch.invokeListMethod<String>('seen') ?? [];
+              if (mounted) {
+                setState(() {
+                  on = e;
+                  rows = r;
+                  seen = s;
+                });
+              }
+            }
+
+            String waktu(Map m) => DateTime.fromMillisecondsSinceEpoch(m['ts'] as int).toString().substring(0, 16);
+
+            String line(Map m) => '[${waktu(m)}] ${m['pkg']} | ${m['title']} | ${m['text']}';
+
+            Future<void> copy() async {
+              await Clipboard.setData(ClipboardData(text: rows.map((m) => maskDigits(line(m))).join('\n')));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Tersalin (angka panjang disamarkan)')));
+              }
+            }
+
+            Future<void> clear() async {
+              await _ch.invokeMethod('clear');
+              load();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('JEND \u2022 Penangkap Notifikasi'), backgroundColor: Colors.transparent),
+                body: ListView(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    Card(
+                      child: ListTile(
+                        leading: Icon(on ? Icons.check_circle : Icons.error_outline, color: on ? Colors.green : Colors.red),
+                        title: Text(on ? 'Akses Notifikasi aktif' : 'Akses Notifikasi belum aktif'),
+                        subtitle: Text(on
+                            ? '${rows.length} notifikasi terekam'
+                            : 'Android 13+: Info aplikasi \u2192 \u22ee \u2192 Izinkan setelan terbatas, lalu aktifkan JEND.'),
+                        trailing: on ? null : TextButton(onPressed: () => _ch.invokeMethod('settings'), child: const Text('Buka')),
+                      ),
+                    ),
+                    Wrap(spacing: 8, children: [
+                      FilledButton.tonal(onPressed: load, child: const Text('Muat ulang')),
+                      FilledButton(onPressed: rows.isEmpty ? null : copy, child: const Text('Salin (disamarkan)')),
+                      OutlinedButton(onPressed: rows.isEmpty ? null : clear, child: const Text('Hapus semua')),
+                    ]),
+                    const SizedBox(height: 8),
+                    for (final m in rows)
+                      Card(
+                        child: ListTile(
+                          dense: true,
+                          isThreeLine: true,
+                          title: Text('${m['title']}'.isEmpty ? '${m['pkg']}' : '${m['title']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text('${m['pkg']} \u2022 ${waktu(m)}\n${m['text']}'),
+                        ),
+                      ),
+                    ExpansionTile(
+                      title: Text('Aplikasi lain yang terlihat (${seen.length}, hanya nama paket)'),
+                      children: [Padding(padding: const EdgeInsets.all(12), child: SelectableText(seen.join('\n')))],
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+          JEND_EOF_3
+          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/NotifDb.kt <<'JEND_EOF_4'
+          package id.jend.jend_finance
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+
+          class NotifDb(ctx: Context) : SQLiteOpenHelper(ctx, "jend_capture.db", null, 1) {
+              override fun onCreate(db: SQLiteDatabase) {
+                  // mnt = menit; UNIQUE mencegah notifikasi yang sama terekam dua kali saat Android memposting ulang
+                  db.execSQL("CREATE TABLE notif(id INTEGER PRIMARY KEY AUTOINCREMENT, pkg TEXT, title TEXT, text TEXT, ts INTEGER, mnt INTEGER, UNIQUE(pkg,title,text,mnt))")
+                  db.execSQL("CREATE TABLE seen(pkg TEXT PRIMARY KEY)")
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+
+              fun add(pkg: String, title: String, text: String, ts: Long) {
+                  val v = ContentValues().apply {
+                      put("pkg", pkg); put("title", title); put("text", text); put("ts", ts); put("mnt", ts / 60000)
+                  }
+                  writableDatabase.insertWithOnConflict("notif", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+              }
+
+              fun seen(pkg: String) {
+                  writableDatabase.insertWithOnConflict("seen", null, ContentValues().apply { put("pkg", pkg) }, SQLiteDatabase.CONFLICT_IGNORE)
+              }
+
+              fun list(): List<Map<String, Any?>> =
+                  readableDatabase.rawQuery("SELECT pkg,title,text,ts FROM notif ORDER BY ts DESC LIMIT 500", null).use { c ->
+                      generateSequence { if (c.moveToNext()) mapOf("pkg" to c.getString(0), "title" to c.getString(1), "text" to c.getString(2), "ts" to c.getLong(3)) else null }.toList()
+                  }
+
+              fun seenList(): List<String> =
+                  readableDatabase.rawQuery("SELECT pkg FROM seen ORDER BY pkg", null).use { c ->
+                      generateSequence { if (c.moveToNext()) c.getString(0) else null }.toList()
+                  }
+
+              fun clear() {
+                  writableDatabase.delete("notif", null, null)
+              }
+          }
+          JEND_EOF_4
+          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/NotifService.kt <<'JEND_EOF_5'
+          package id.jend.jend_finance
+
+          import android.app.Notification
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          class NotifService : NotificationListenerService() {
+              private val db by lazy { NotifDb(this) }
+
+              // shortcut: daftar putih berbasis kata di nama paket (tebakan), upgrade ke nama paket pasti setelah terlihat di "aplikasi lain yang terlihat"
+              private val keys = listOf("wondr", "bni", "seabank", "shopee")
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  val pkg = sbn.packageName
+                  if (keys.none { pkg.contains(it, ignoreCase = true) }) {
+                      db.seen(pkg) // hanya nama paket, isi notifikasi aplikasi lain tidak disimpan
+                      return
+                  }
+                  val ex = sbn.notification.extras
+                  val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+                  val text = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString().orEmpty()
+                  if (text.isBlank()) return // ringkasan grup biasanya kosong
+                  db.add(pkg, title, text, sbn.postTime)
+              }
+          }
+          JEND_EOF_5
+          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/MainActivity.kt <<'JEND_EOF_6'
+          package id.jend.jend_finance
+
+          import android.content.Intent
+          import android.provider.Settings
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  val db = NotifDb(this)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jend/notif").setMethodCallHandler { call, result ->
+                      when (call.method) {
+                          "list" -> result.success(db.list())
+                          "seen" -> result.success(db.seenList())
+                          "clear" -> { db.clear(); result.success(null) }
+                          "enabled" -> result.success(
+                              Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+                          )
+                          "settings" -> { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); result.success(null) }
+                          else -> result.notImplemented()
+                      }
+                  }
+              }
+          }
+          JEND_EOF_6
+          python3 - <<'JEND_PY'
+          p = 'app/android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          svc = '<service android:name=".NotifService" android:exported="true" android:label="JEND" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter></service>'
+          assert '</application>' in s
+          open(p, 'w').write(s.replace('</application>', svc + '</application>'))
+          JEND_PY
+      - name: Tes
+        working-directory: app
+        run: flutter test
+      - name: Build APK
+        working-directory: app
+        run: flutter build apk --release
+      - name: Rilis APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v0.1-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "JEND v0.1 build ${{ github.run_number }}" \
+            --notes "APK penangkap notifikasi"
