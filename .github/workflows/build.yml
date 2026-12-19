@@ -22,17 +22,20 @@ jobs:
         run: |
           flutter create --org id.jend --project-name jend_finance --platforms=android app
           rm -f app/test/widget_test.dart
-          mkdir -p app/lib app/test app/android/app/src/main/kotlin/id/jend/jend_finance
+          mkdir -p app/lib app/test
           cat > app/pubspec.yaml <<'JEND_EOF_0'
           name: jend_finance
-          description: JEND FINANCE v0.1 penangkap notifikasi
+          description: JEND FINANCE v0.2 baca screenshot riwayat transaksi
           publish_to: none
-          version: 0.1.0+1
+          version: 0.2.0+2
           environment:
             sdk: '>=3.0.0'
           dependencies:
             flutter:
               sdk: flutter
+            image_picker: ^1.1.2
+            google_mlkit_text_recognition: ^0.15.0
+            sqflite: ^2.4.1
           dev_dependencies:
             flutter_test:
               sdk: flutter
@@ -46,23 +49,234 @@ jobs:
                 return d.substring(0, 2) + '*' * (d.length - 4) + d.substring(d.length - 2);
               });
           JEND_EOF_1
-          cat > app/test/mask_test.dart <<'JEND_EOF_2'
-          import 'package:flutter_test/flutter_test.dart';
-          import 'package:jend_finance/mask.dart';
+          cat > app/lib/parse.dart <<'JEND_EOF_2'
+          // Parser murni (tanpa Flutter) supaya bisa dites. Mengerti dua layout:
+          // SeaBank: judul di baris atas, jenis + nominal sebaris, tanggal+jam di baris bawah.
+          // wondr: tanggal sebagai header grup, judul + nominal sebaris, keterangan di baris bawah.
+          class Ln {
+            final String t;
+            final double top, bottom, left;
+            const Ln(this.t, this.top, this.bottom, this.left);
+          }
 
-          void main() {
-            test('angka panjang disamarkan, nominal tetap', () {
-              expect(maskDigits('PLN 32008802111 Rp1.500.000'), 'PLN 32*******11 Rp1.500.000');
-              expect(maskDigits('no 123 Rp1500000'), 'no 123 Rp1500000');
+          class Tx {
+            String app;
+            String title;
+            String detail;
+            DateTime date;
+            bool hasTime;
+            int amount; // bertanda: + masuk, - keluar
+            bool dateUnsure;
+            bool signUnsure;
+            bool pick = true;
+            Tx({
+              required this.app,
+              required this.title,
+              required this.detail,
+              required this.date,
+              required this.hasTime,
+              required this.amount,
+              this.dateUnsure = false,
+              this.signUnsure = false,
             });
           }
+
+          class Parsed {
+            final List<Tx> txs;
+            final DateTime? lastDate;
+            Parsed(this.txs, this.lastDate);
+          }
+
+          const _mon = ['jan', 'feb', 'mar', 'apr', 'mei', 'jun', 'jul', 'agu', 'sep', 'okt', 'nov', 'des'];
+          final _dt = RegExp(r'(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})(?:\s*,?\s*(\d{1,2})[:.](\d{2}))?');
+          final _amt = RegExp(r'([+\-\u2212\u2013])?\s*Rp\.?\s*([\d.]+)(?:,\d{1,2})?\s*$');
+
+          ({DateTime d, bool time, bool lead, bool full})? _date(String s) {
+            final m = _dt.firstMatch(s);
+            if (m == null) return null;
+            final mo = _mon.indexOf(m[2]!.substring(0, 3).toLowerCase());
+            if (mo < 0) return null;
+            final time = m[4] != null;
+            final d = DateTime(int.parse(m[3]!), mo + 1, int.parse(m[1]!), time ? int.parse(m[4]!) : 0, time ? int.parse(m[5]!) : 0);
+            return (d: d, time: time, lead: m.start == 0, full: m.end == s.length);
+          }
+
+          DateTime? _header(String s) {
+            final x = _date(s);
+            return x != null && !x.time && x.lead && x.full ? x.d : null;
+          }
+
+          DateTime? _stamp(String s) {
+            final x = _date(s);
+            return x != null && x.time && x.lead ? x.d : null;
+          }
+
+          String detectApp(String all) {
+            final a = all.toLowerCase();
+            if (a.contains('bunga & pajak') || a.contains('hari terakhir')) return 'SeaBank';
+            if (a.contains('e-statement') || a.contains('semua transaksi')) return 'wondr';
+            if (a.contains('shopeepay') || a.contains('spay')) return 'ShopeePay';
+            return '?';
+          }
+
+          // Gabungkan potongan teks OCR yang sejajar secara vertikal menjadi satu baris.
+          List<String> toRows(List<Ln> ls) {
+            final s = [...ls]..sort((a, b) => (a.top + a.bottom).compareTo(b.top + b.bottom));
+            final rows = <List<Ln>>[];
+            for (final l in s) {
+              final cy = (l.top + l.bottom) / 2;
+              if (rows.isNotEmpty) {
+                final last = rows.last;
+                final lcy = last.map((x) => (x.top + x.bottom) / 2).reduce((a, b) => a + b) / last.length;
+                if ((cy - lcy).abs() < (l.bottom - l.top) * 0.6) {
+                  last.add(l);
+                  continue;
+                }
+              }
+              rows.add([l]);
+            }
+            return rows.map((r) {
+              r.sort((a, b) => a.left.compareTo(b.left));
+              return r.map((x) => x.t).join(' ');
+            }).toList();
+          }
+
+          Parsed parseRows(List<String> rows, {DateTime? carry}) {
+            final app = detectApp(rows.join('\n'));
+            final out = <Tx>[];
+            DateTime? cur = carry;
+            var unsure = carry != null; // tanggal turunan dari screenshot sebelumnya, belum tentu benar
+            for (var i = 0; i < rows.length; i++) {
+              final r = rows[i].trim();
+              final h = _header(r);
+              if (h != null) {
+                cur = h;
+                unsure = false;
+                continue;
+              }
+              final m = _amt.firstMatch(r);
+              if (m == null) continue;
+              final n = int.tryParse(m[2]!.replaceAll('.', ''));
+              if (n == null) continue;
+              final left = r.substring(0, m.start).trim();
+              final next = i + 1 < rows.length ? rows[i + 1].trim() : '';
+              final nd = _stamp(next);
+              String title, detail;
+              DateTime? when;
+              if (nd != null) {
+                final prev = i > 0 ? rows[i - 1].trim() : '';
+                title = (_amt.hasMatch(prev) || _header(prev) != null || _stamp(prev) != null) ? '' : prev;
+                detail = left;
+                when = nd;
+              } else {
+                title = left;
+                detail = (next.isEmpty || _amt.hasMatch(next) || _header(next) != null) ? '' : next;
+              }
+              final sign = m[1];
+              final today = DateTime.now();
+              out.add(Tx(
+                app: app,
+                title: title,
+                detail: detail,
+                date: when ?? cur ?? DateTime(today.year, today.month, today.day),
+                hasTime: when != null,
+                amount: (sign == '+' ? 1 : -1) * n, // tanpa tanda dianggap keluar, ditandai agar dicek
+                dateUnsure: when == null && (cur == null || unsure),
+                signUnsure: sign == null,
+              ));
+            }
+            return Parsed(out, cur);
+          }
+
+          String norm(String s) => s.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+
+          // Baris dengan jam: aplikasi+waktu+nominal sudah cukup unik. Tanpa jam (wondr): ikutkan judul.
+          String keyOf(Tx t) => '${t.app}|${t.date.millisecondsSinceEpoch}|${t.amount}|${t.hasTime ? '' : norm(t.title)}';
+
+          // shortcut: tumpang tindih antar screenshot dihitung sebagai jumlah terbanyak per kunci;
+          // dua transaksi identik di screenshot berbeda yang tidak tumpang tindih bisa terbaca satu. Upgrade bila perlu.
+          Map<String, List<Tx>> bestPerKey(List<List<Tx>> imgs) {
+            final best = <String, List<Tx>>{};
+            for (final img in imgs) {
+              final g = <String, List<Tx>>{};
+              for (final t in img) {
+                g.putIfAbsent(keyOf(t), () => []).add(t);
+              }
+              g.forEach((k, v) {
+                if (v.length > (best[k]?.length ?? 0)) best[k] = v;
+              });
+            }
+            return best;
+          }
+
+          String rp(int n) {
+            final s = n.abs().toString();
+            final b = StringBuffer();
+            for (var i = 0; i < s.length; i++) {
+              if (i > 0 && (s.length - i) % 3 == 0) b.write('.');
+              b.write(s[i]);
+            }
+            return '${n < 0 ? '-' : '+'}Rp$b';
+          }
+
+          String fmt(DateTime d, bool time) {
+            String p(int x) => x.toString().padLeft(2, '0');
+            return '${p(d.day)}/${p(d.month)}/${d.year}${time ? ' ${p(d.hour)}:${p(d.minute)}' : ''}';
+          }
           JEND_EOF_2
-          cat > app/lib/main.dart <<'JEND_EOF_3'
+          cat > app/lib/db.dart <<'JEND_EOF_3'
+          import 'package:sqflite/sqflite.dart';
+          import 'parse.dart';
+
+          class Db {
+            static Database? _d;
+
+            static Future<Database> get d async => _d ??= await openDatabase(
+                  '${await getDatabasesPath()}/jend.db',
+                  version: 1,
+                  onCreate: (db, v) => db.execute(
+                      'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER)'),
+                );
+
+            static Future<List<Map<String, Object?>>> all() async => (await d).query('tx', orderBy: 'ts DESC, id DESC');
+
+            static Future<void> del(int id) async => (await d).delete('tx', where: 'id=?', whereArgs: [id]);
+
+            static Future<void> add(Tx t) async => (await d).insert('tx', {
+                  'app': t.app,
+                  'ts': t.date.millisecondsSinceEpoch,
+                  'has_time': t.hasTime ? 1 : 0,
+                  'title': t.title,
+                  'detail': t.detail,
+                  'amount': t.amount,
+                });
+
+            static Future<int> count(Tx t) async {
+              final w = t.hasTime ? 'app=? AND ts=? AND amount=?' : 'app=? AND ts=? AND amount=? AND lower(title)=?';
+              final a = [t.app, t.date.millisecondsSinceEpoch, t.amount, if (!t.hasTime) t.title.toLowerCase().trim()];
+              return Sqflite.firstIntValue(await (await d).rawQuery('SELECT COUNT(*) FROM tx WHERE $w', a)) ?? 0;
+            }
+
+            // Gabung hasil semua screenshot, buang yang tumpang tindih dan yang sudah tersimpan.
+            static Future<List<Tx>> fresh(List<List<Tx>> imgs) async {
+              final out = <Tx>[];
+              for (final v in bestPerKey(imgs).values) {
+                final have = await count(v.first);
+                if (v.length > have) out.addAll(v.skip(have));
+              }
+              out.sort((a, b) => b.date.compareTo(a.date));
+              return out;
+            }
+          }
+          JEND_EOF_3
+          cat > app/lib/main.dart <<'JEND_EOF_4'
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
+          import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+          import 'package:image_picker/image_picker.dart';
+          import 'db.dart';
           import 'mask.dart';
-
-          const _ch = MethodChannel('jend/notif');
+          import 'parse.dart';
 
           void main() => runApp(const JendApp());
 
@@ -81,211 +295,360 @@ jobs:
                 );
           }
 
+          const _hijau = Color(0xFF2E7D32);
+          const _merah = Color(0xFFC62828);
+
           class Home extends StatefulWidget {
             const Home({super.key});
             @override
             State<Home> createState() => _HomeState();
           }
 
-          class _HomeState extends State<Home> with WidgetsBindingObserver {
-            List<Map> rows = [];
-            List<String> seen = [];
-            bool on = false;
+          class _HomeState extends State<Home> {
+            List<Map<String, Object?>> rows = [];
+            bool busy = false;
 
             @override
             void initState() {
               super.initState();
-              WidgetsBinding.instance.addObserver(this);
               load();
-            }
-
-            @override
-            void dispose() {
-              WidgetsBinding.instance.removeObserver(this);
-              super.dispose();
-            }
-
-            @override
-            void didChangeAppLifecycleState(AppLifecycleState s) {
-              if (s == AppLifecycleState.resumed) load();
             }
 
             Future<void> load() async {
-              final e = await _ch.invokeMethod<bool>('enabled') ?? false;
-              final r = await _ch.invokeListMethod<Map>('list') ?? [];
-              final s = await _ch.invokeListMethod<String>('seen') ?? [];
-              if (mounted) {
-                setState(() {
-                  on = e;
-                  rows = r;
-                  seen = s;
-                });
-              }
+              final r = await Db.all();
+              if (mounted) setState(() => rows = [...r]);
             }
 
-            String waktu(Map m) => DateTime.fromMillisecondsSinceEpoch(m['ts'] as int).toString().substring(0, 16);
-
-            String line(Map m) => '[${waktu(m)}] ${m['pkg']} | ${m['title']} | ${m['text']}';
-
-            Future<void> copy() async {
-              await Clipboard.setData(ClipboardData(text: rows.map((m) => maskDigits(line(m))).join('\n')));
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Tersalin (angka panjang disamarkan)')));
+            Future<void> pick() async {
+              final files = await ImagePicker().pickMultiImage();
+              if (files.isEmpty) return;
+              setState(() => busy = true);
+              try {
+                final rec = TextRecognizer(script: TextRecognitionScript.latin);
+                final imgs = <List<Tx>>[];
+                final raw = StringBuffer();
+                DateTime? carry;
+                for (final f in files) {
+                  final res = await rec.processImage(InputImage.fromFilePath(f.path));
+                  final lns = [
+                    for (final b in res.blocks)
+                      for (final l in b.lines) Ln(l.text, l.boundingBox.top, l.boundingBox.bottom, l.boundingBox.left)
+                  ];
+                  final rws = toRows(lns);
+                  raw.writeln(rws.join('\n'));
+                  raw.writeln('-----');
+                  final p = parseRows(rws, carry: carry);
+                  carry = p.lastDate ?? carry;
+                  imgs.add(p.txs);
+                }
+                await rec.close();
+                final fresh = await Db.fresh(imgs);
+                if (!mounted) return;
+                final saved = await Navigator.push<bool>(
+                    context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), files.length)));
+                if (saved == true) load();
+              } finally {
+                if (mounted) setState(() => busy = false);
               }
-            }
-
-            Future<void> clear() async {
-              await _ch.invokeMethod('clear');
-              load();
             }
 
             @override
             Widget build(BuildContext context) {
+              var masuk = 0, keluar = 0;
+              for (final r in rows) {
+                final a = r['amount'] as int;
+                if (a > 0) {
+                  masuk += a;
+                } else {
+                  keluar += a;
+                }
+              }
               return Scaffold(
-                appBar: AppBar(title: const Text('JEND \u2022 Penangkap Notifikasi'), backgroundColor: Colors.transparent),
+                appBar: AppBar(title: const Text('JEND FINANCE'), backgroundColor: Colors.transparent),
                 body: ListView(
                   padding: const EdgeInsets.all(12),
                   children: [
                     Card(
                       child: ListTile(
-                        leading: Icon(on ? Icons.check_circle : Icons.error_outline, color: on ? Colors.green : Colors.red),
-                        title: Text(on ? 'Akses Notifikasi aktif' : 'Akses Notifikasi belum aktif'),
-                        subtitle: Text(on
-                            ? '${rows.length} notifikasi terekam'
-                            : 'Android 13+: Info aplikasi \u2192 \u22ee \u2192 Izinkan setelan terbatas, lalu aktifkan JEND.'),
-                        trailing: on ? null : TextButton(onPressed: () => _ch.invokeMethod('settings'), child: const Text('Buka')),
+                        title: Text('Masuk ${rp(masuk)}  \u2022  Keluar ${rp(keluar)}'),
+                        subtitle: Text('${rows.length} transaksi tercatat \u2022 geser ke samping untuk menghapus'),
                       ),
                     ),
-                    Wrap(spacing: 8, children: [
-                      FilledButton.tonal(onPressed: load, child: const Text('Muat ulang')),
-                      FilledButton(onPressed: rows.isEmpty ? null : copy, child: const Text('Salin (disamarkan)')),
-                      OutlinedButton(onPressed: rows.isEmpty ? null : clear, child: const Text('Hapus semua')),
-                    ]),
+                    FilledButton.icon(
+                      onPressed: busy ? null : pick,
+                      icon: busy
+                          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.photo_library),
+                      label: Text(busy ? 'Membaca...' : 'Pilih screenshot riwayat'),
+                    ),
                     const SizedBox(height: 8),
-                    for (final m in rows)
-                      Card(
-                        child: ListTile(
-                          dense: true,
-                          isThreeLine: true,
-                          title: Text('${m['title']}'.isEmpty ? '${m['pkg']}' : '${m['title']}', style: const TextStyle(fontWeight: FontWeight.bold)),
-                          subtitle: Text('${m['pkg']} \u2022 ${waktu(m)}\n${m['text']}'),
+                    for (final r in rows)
+                      Dismissible(
+                        key: ValueKey(r['id']),
+                        background: Container(color: Colors.red.shade100),
+                        onDismissed: (_) {
+                          setState(() => rows.removeWhere((x) => x['id'] == r['id']));
+                          Db.del(r['id'] as int);
+                        },
+                        child: Card(
+                          child: ListTile(
+                            dense: true,
+                            title: Text((r['title'] as String).isEmpty ? '${r['detail']}' : '${r['title']}'),
+                            subtitle: Text(
+                                '${r['detail']} \u2022 ${fmt(DateTime.fromMillisecondsSinceEpoch(r['ts'] as int), r['has_time'] == 1)} \u2022 ${r['app']}'),
+                            trailing: Text(rp(r['amount'] as int),
+                                style: TextStyle(fontWeight: FontWeight.bold, color: (r['amount'] as int) > 0 ? _hijau : _merah)),
+                          ),
                         ),
                       ),
-                    ExpansionTile(
-                      title: Text('Aplikasi lain yang terlihat (${seen.length}, hanya nama paket)'),
-                      children: [Padding(padding: const EdgeInsets.all(12), child: SelectableText(seen.join('\n')))],
-                    ),
                   ],
                 ),
               );
             }
           }
-          JEND_EOF_3
-          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/NotifDb.kt <<'JEND_EOF_4'
-          package id.jend.jend_finance
 
-          import android.content.ContentValues
-          import android.content.Context
-          import android.database.sqlite.SQLiteDatabase
-          import android.database.sqlite.SQLiteOpenHelper
+          class Review extends StatefulWidget {
+            final List<Tx> txs;
+            final String raw;
+            final int nImg;
+            const Review(this.txs, this.raw, this.nImg, {super.key});
+            @override
+            State<Review> createState() => _ReviewState();
+          }
 
-          class NotifDb(ctx: Context) : SQLiteOpenHelper(ctx, "jend_capture.db", null, 1) {
-              override fun onCreate(db: SQLiteDatabase) {
-                  // mnt = menit; UNIQUE mencegah notifikasi yang sama terekam dua kali saat Android memposting ulang
-                  db.execSQL("CREATE TABLE notif(id INTEGER PRIMARY KEY AUTOINCREMENT, pkg TEXT, title TEXT, text TEXT, ts INTEGER, mnt INTEGER, UNIQUE(pkg,title,text,mnt))")
-                  db.execSQL("CREATE TABLE seen(pkg TEXT PRIMARY KEY)")
+          class _ReviewState extends State<Review> {
+            Future<void> edit(Tx t) async {
+              final c = TextEditingController(text: t.amount.abs().toString());
+              var masuk = t.amount > 0;
+              var d = t.date;
+              await showDialog<void>(
+                context: context,
+                builder: (_) => StatefulBuilder(
+                  builder: (ctx, set) => AlertDialog(
+                    title: const Text('Edit transaksi'),
+                    content: Column(mainAxisSize: MainAxisSize.min, children: [
+                      TextField(
+                          controller: c,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: 'Nominal (Rp, angka saja)')),
+                      SwitchListTile(
+                          title: Text(masuk ? 'Pemasukan' : 'Pengeluaran'), value: masuk, onChanged: (v) => set(() => masuk = v)),
+                      TextButton(
+                        onPressed: () async {
+                          final p = await showDatePicker(
+                              context: ctx, initialDate: d, firstDate: DateTime(2020), lastDate: DateTime(2100));
+                          if (p != null) set(() => d = DateTime(p.year, p.month, p.day, d.hour, d.minute));
+                        },
+                        child: Text('Tanggal: ${fmt(d, false)}'),
+                      ),
+                    ]),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
+                      FilledButton(
+                        onPressed: () {
+                          final n = int.tryParse(c.text) ?? t.amount.abs();
+                          setState(() {
+                            t.amount = masuk ? n : -n;
+                            t.date = d;
+                            t.signUnsure = false;
+                            t.dateUnsure = false;
+                          });
+                          Navigator.pop(ctx);
+                        },
+                        child: const Text('OK'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Future<void> save() async {
+              for (final t in widget.txs.where((t) => t.pick)) {
+                await Db.add(t);
               }
+              if (mounted) Navigator.pop(context, true);
+            }
 
-              override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
-
-              fun add(pkg: String, title: String, text: String, ts: Long) {
-                  val v = ContentValues().apply {
-                      put("pkg", pkg); put("title", title); put("text", text); put("ts", ts); put("mnt", ts / 60000)
-                  }
-                  writableDatabase.insertWithOnConflict("notif", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+            Future<void> copyRaw() async {
+              await Clipboard.setData(ClipboardData(text: maskDigits(widget.raw)));
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Teks mentah tersalin')));
               }
+            }
 
-              fun seen(pkg: String) {
-                  writableDatabase.insertWithOnConflict("seen", null, ContentValues().apply { put("pkg", pkg) }, SQLiteDatabase.CONFLICT_IGNORE)
-              }
-
-              fun list(): List<Map<String, Any?>> =
-                  readableDatabase.rawQuery("SELECT pkg,title,text,ts FROM notif ORDER BY ts DESC LIMIT 500", null).use { c ->
-                      generateSequence { if (c.moveToNext()) mapOf("pkg" to c.getString(0), "title" to c.getString(1), "text" to c.getString(2), "ts" to c.getLong(3)) else null }.toList()
-                  }
-
-              fun seenList(): List<String> =
-                  readableDatabase.rawQuery("SELECT pkg FROM seen ORDER BY pkg", null).use { c ->
-                      generateSequence { if (c.moveToNext()) c.getString(0) else null }.toList()
-                  }
-
-              fun clear() {
-                  writableDatabase.delete("notif", null, null)
-              }
+            @override
+            Widget build(BuildContext context) {
+              final n = widget.txs.where((t) => t.pick).length;
+              return Scaffold(
+                appBar: AppBar(title: Text('Cek hasil (${widget.nImg} gambar)'), backgroundColor: Colors.transparent),
+                body: Column(children: [
+                  Expanded(
+                    child: widget.txs.isEmpty
+                        ? const Center(
+                            child: Padding(
+                              padding: EdgeInsets.all(24),
+                              child: Text('Tidak ada transaksi baru. Semua sudah tersimpan, atau teks tidak terbaca. '
+                                  'Coba "Salin teks mentah" lalu kirim ke Claude.'),
+                            ),
+                          )
+                        : ListView(children: [
+                            for (final t in widget.txs)
+                              ListTile(
+                                leading: Checkbox(value: t.pick, onChanged: (v) => setState(() => t.pick = v ?? false)),
+                                title: Text(t.title.isEmpty ? t.detail : t.title),
+                                subtitle: Text('${t.detail} \u2022 ${fmt(t.date, t.hasTime)} \u2022 ${t.app}'
+                                    '${t.dateUnsure ? '\n\u26a0 tanggal belum pasti, ketuk untuk cek' : ''}'
+                                    '${t.signUnsure ? '\n\u26a0 masuk/keluar belum pasti, ketuk untuk cek' : ''}'),
+                                isThreeLine: t.dateUnsure || t.signUnsure,
+                                trailing: Text(rp(t.amount),
+                                    style: TextStyle(fontWeight: FontWeight.bold, color: t.amount > 0 ? _hijau : _merah)),
+                                onTap: () => edit(t),
+                              ),
+                          ]),
+                  ),
+                  SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Row(children: [
+                        TextButton(onPressed: copyRaw, child: const Text('Salin teks mentah')),
+                        const Spacer(),
+                        FilledButton(onPressed: n == 0 ? null : save, child: Text('Simpan $n')),
+                      ]),
+                    ),
+                  ),
+                ]),
+              );
+            }
           }
           JEND_EOF_4
-          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/NotifService.kt <<'JEND_EOF_5'
-          package id.jend.jend_finance
+          cat > app/test/mask_test.dart <<'JEND_EOF_5'
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:jend_finance/mask.dart';
 
-          import android.app.Notification
-          import android.service.notification.NotificationListenerService
-          import android.service.notification.StatusBarNotification
-
-          class NotifService : NotificationListenerService() {
-              private val db by lazy { NotifDb(this) }
-
-              // shortcut: daftar putih berbasis kata di nama paket (tebakan), upgrade ke nama paket pasti setelah terlihat di "aplikasi lain yang terlihat"
-              private val keys = listOf("wondr", "bni", "seabank", "shopee")
-
-              override fun onNotificationPosted(sbn: StatusBarNotification) {
-                  val pkg = sbn.packageName
-                  if (keys.none { pkg.contains(it, ignoreCase = true) }) {
-                      db.seen(pkg) // hanya nama paket, isi notifikasi aplikasi lain tidak disimpan
-                      return
-                  }
-                  val ex = sbn.notification.extras
-                  val title = ex.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-                  val text = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT) ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString().orEmpty()
-                  if (text.isBlank()) return // ringkasan grup biasanya kosong
-                  db.add(pkg, title, text, sbn.postTime)
-              }
+          void main() {
+            test('angka panjang disamarkan, nominal tetap', () {
+              expect(maskDigits('PLN 32008802111 Rp1.500.000'), 'PLN 32*******11 Rp1.500.000');
+              expect(maskDigits('no 123 Rp1500000'), 'no 123 Rp1500000');
+            });
           }
           JEND_EOF_5
-          cat > app/android/app/src/main/kotlin/id/jend/jend_finance/MainActivity.kt <<'JEND_EOF_6'
-          package id.jend.jend_finance
+          cat > app/test/parse_test.dart <<'JEND_EOF_6'
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:jend_finance/parse.dart';
 
-          import android.content.Intent
-          import android.provider.Settings
-          import io.flutter.embedding.android.FlutterActivity
-          import io.flutter.embedding.engine.FlutterEngine
-          import io.flutter.plugin.common.MethodChannel
+          const sea = [
+            'Riwayat Transaksi',
+            '30 Hari Terakhir Semua Transaksi',
+            'Tampilkan bunga & pajak',
+            'Pln Prabayar 50000',
+            'Tagihan - PLN Prabayar -Rp 52.750',
+            '19 Des 2026, 18:27',
+            'Bunga Tabungan',
+            'Bunga +Rp 4',
+            '19 Des 2026, 01:22',
+            'Erna Nurfadilah',
+            'Transfer -Rp 3.010.000',
+            '18 Des 2026, 18:30',
+            'SPinjam',
+            'Transfer +Rp 3.069.000',
+            '18 Des 2026, 18:27',
+            'Muhammad Faruq Alghifari',
+          ];
 
-          class MainActivity : FlutterActivity() {
-              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-                  super.configureFlutterEngine(flutterEngine)
-                  val db = NotifDb(this)
-                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jend/notif").setMethodCallHandler { call, result ->
-                      when (call.method) {
-                          "list" -> result.success(db.list())
-                          "seen" -> result.success(db.seenList())
-                          "clear" -> { db.clear(); result.success(null) }
-                          "enabled" -> result.success(
-                              Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
-                          )
-                          "settings" -> { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); result.success(null) }
-                          else -> result.notImplemented()
-                      }
-                  }
-              }
+          const won = [
+            'Semua transaksi Lihat e-Statement',
+            'Agu Sep Okt Nov Des',
+            '19 Desember 2026',
+            'Pembayaran QRIS -Rp20.000',
+            'BAHARI JUICE - BEKASI',
+            'Tarik Tunai -Rp100.000',
+            'ATM KCP TANJUNG SARI 3',
+            '18 Desember 2026',
+            'Virtual Account -Rp72.162',
+            'SHOPEE-FXXXXXXXXXXXXXXXXX5/EXXXX...',
+            'Transfer -Rp3.500.000',
+            'SEABANK - ERNA NURFADILAH',
+            'Biaya -Rp2.500',
+            'TRANSFER BI-FAST',
+          ];
+
+          void main() {
+            test('SeaBank: judul atas, jenis+nominal sebaris, tanggal+jam bawah', () {
+              final t = parseRows(sea).txs;
+              expect(t.length, 4);
+              expect(t[0].app, 'SeaBank');
+              expect(t[0].title, 'Pln Prabayar 50000');
+              expect(t[0].detail, 'Tagihan - PLN Prabayar');
+              expect(t[0].amount, -52750);
+              expect(t[0].date, DateTime(2026, 12, 19, 18, 27));
+              expect(t[1].amount, 4);
+              expect(t[2].amount, -3010000);
+              expect(t[3].amount, 3069000);
+              expect(t[3].title, 'SPinjam');
+            });
+
+            test('wondr: header tanggal, judul+nominal sebaris, keterangan bawah', () {
+              final t = parseRows(won).txs;
+              expect(t.length, 5);
+              expect(t[0].app, 'wondr');
+              expect(t[0].title, 'Pembayaran QRIS');
+              expect(t[0].detail, 'BAHARI JUICE - BEKASI');
+              expect(t[0].amount, -20000);
+              expect(t[0].date, DateTime(2026, 12, 19));
+              expect(t[0].hasTime, false);
+              expect(t[2].amount, -72162);
+              expect(t[2].date, DateTime(2026, 12, 18));
+              expect(t[4].detail, 'TRANSFER BI-FAST');
+            });
+
+            test('baris sebelum header memakai tanggal screenshot sebelumnya dan ditandai', () {
+              final p = parseRows([
+                'Transfer +Rp430.000',
+                'BNI - INTAN FITRIANI GUSDINAR',
+                '16 Desember 2026',
+                'Pembayaran QRIS -Rp10.500',
+                'CENTRAL KELAPA TANJUNGSAR - SUME...',
+              ], carry: DateTime(2026, 12, 18));
+              expect(p.txs[0].amount, 430000);
+              expect(p.txs[0].date, DateTime(2026, 12, 18));
+              expect(p.txs[0].dateUnsure, true);
+              expect(p.txs[1].dateUnsure, false);
+              expect(p.txs[1].date, DateTime(2026, 12, 16));
+              expect(p.lastDate, DateTime(2026, 12, 16));
+            });
+
+            test('tanpa tanda +/- ditandai tidak pasti', () {
+              final t = parseRows(['19 Desember 2026', 'Biaya Rp2.500', 'TRANSFER BI-FAST']).txs;
+              expect(t[0].signUnsure, true);
+              expect(t[0].amount, -2500);
+            });
+
+            test('potongan OCR sejajar digabung jadi satu baris', () {
+              final r = toRows([
+                const Ln('-Rp20.000', 568, 590, 700),
+                const Ln('Pembayaran QRIS', 566, 592, 190),
+                const Ln('BAHARI JUICE', 618, 640, 190),
+              ]);
+              expect(r, ['Pembayaran QRIS -Rp20.000', 'BAHARI JUICE']);
+            });
+
+            test('screenshot tumpang tindih tidak ganda, transaksi kembar tidak hilang', () {
+              final a = parseRows(won.sublist(0, 10)).txs;
+              final b = parseRows(won.sublist(7)).txs;
+              final u = bestPerKey([a, b]);
+              expect(u.values.fold<int>(0, (s, v) => s + v.length), 5);
+              final x = parseRows(['19 Desember 2026', 'Pembayaran QRIS -Rp10.000', 'A', 'Pembayaran QRIS -Rp10.000', 'B']).txs;
+              expect(bestPerKey([x]).values.fold<int>(0, (s, v) => s + v.length), 2);
+            });
+
+            test('format rupiah', () {
+              expect(rp(-3010000), '-Rp3.010.000');
+              expect(rp(4), '+Rp4');
+            });
           }
           JEND_EOF_6
-          python3 - <<'JEND_PY'
-          p = 'app/android/app/src/main/AndroidManifest.xml'
-          s = open(p).read()
-          svc = '<service android:name=".NotifService" android:exported="true" android:label="JEND" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter></service>'
-          assert '</application>' in s
-          open(p, 'w').write(s.replace('</application>', svc + '</application>'))
-          JEND_PY
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' app/android/app/build.gradle.kts app/android/app/build.gradle 2>/dev/null || true
       - name: Tes
         working-directory: app
         run: flutter test
@@ -296,6 +659,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.1-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "JEND v0.1 build ${{ github.run_number }}" \
-            --notes "APK penangkap notifikasi"
+          gh release create "v0.2-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "JEND v0.2 build ${{ github.run_number }}" \
+            --notes "Baca screenshot riwayat transaksi"
