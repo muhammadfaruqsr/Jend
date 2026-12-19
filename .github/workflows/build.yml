@@ -649,13 +649,63 @@ jobs:
             });
           }
           JEND_EOF_6
-          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' app/android/app/build.gradle.kts app/android/app/build.gradle 2>/dev/null || true
+
+          # --- PERBAIKAN 1: proguard rules untuk google_mlkit_text_recognition ---
+          cat > app/android/app/proguard-rules.pro <<'JEND_EOF_PG'
+          -dontwarn com.google.mlkit.vision.text.chinese.**
+          -dontwarn com.google.mlkit.vision.text.devanagari.**
+          -dontwarn com.google.mlkit.vision.text.japanese.**
+          -dontwarn com.google.mlkit.vision.text.korean.**
+          JEND_EOF_PG
+
+          # --- PERBAIKAN 2: minSdk 24 + pasang proguardFiles di build.gradle.kts ---
+          python3 - <<'JEND_EOF_PY'
+          import pathlib, re
+
+          p = pathlib.Path('app/android/app/build.gradle.kts')
+          if not p.exists():
+              p = pathlib.Path('app/android/app/build.gradle')
+          s = p.read_text()
+
+          # Ganti minSdk
+          s = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 24', s)
+          s = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 24', s)
+
+          # Pastikan release build punya proguardFiles
+          if 'proguard-rules.pro' not in s:
+              if 'proguardFiles' in s:
+                  s = s.replace(
+                      'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
+                      'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'
+                  )
+                  # jika sudah ada proguardFiles tanpa file kita, tambahkan
+                  s = re.sub(
+                      r'(proguardFiles\([^)]*)\)',
+                      r'\1, "proguard-rules.pro")',
+                      s, count=1
+                  )
+              else:
+                  s = s.replace(
+                      'release {',
+                      'release {\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'
+                  )
+
+          p.write_text(s)
+          print('build file:', p)
+          print(s)
+          JEND_EOF_PY
+
+          # --- PERBAIKAN 3: verifikasi konfigurasi sebelum build ---
+          echo "=== build.gradle ==="
+          cat app/android/app/build.gradle.kts 2>/dev/null || cat app/android/app/build.gradle
+          echo "=== proguard-rules.pro ==="
+          cat app/android/app/proguard-rules.pro
       - name: Tes
         working-directory: app
         run: flutter test
       - name: Build APK
         working-directory: app
-        run: flutter build apk --release --no-shrink
+        run: flutter build apk --release
       - name: Rilis APK
         env:
           GH_TOKEN: ${{ github.token }}
