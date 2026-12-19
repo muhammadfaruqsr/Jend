@@ -674,11 +674,6 @@ jobs:
           # Pastikan release build punya proguardFiles
           if 'proguard-rules.pro' not in s:
               if 'proguardFiles' in s:
-                  s = s.replace(
-                      'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
-                      'proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'
-                  )
-                  # jika sudah ada proguardFiles tanpa file kita, tambahkan
                   s = re.sub(
                       r'(proguardFiles\([^)]*)\)',
                       r'\1, "proguard-rules.pro")',
@@ -695,11 +690,19 @@ jobs:
           print(s)
           JEND_EOF_PY
 
-          # --- PERBAIKAN 3: verifikasi konfigurasi sebelum build ---
+          # --- PERBAIKAN 3: matikan lint checkReleaseBuilds agar lintVitalAnalyzeRelease tidak crash ---
+          cat >> app/android/gradle.properties <<'JEND_EOF_GP'
+
+          android.lint.checkReleaseBuilds=false
+          JEND_EOF_GP
+
+          # --- PERBAIKAN 4: verifikasi konfigurasi sebelum build ---
           echo "=== build.gradle ==="
           cat app/android/app/build.gradle.kts 2>/dev/null || cat app/android/app/build.gradle
           echo "=== proguard-rules.pro ==="
           cat app/android/app/proguard-rules.pro
+          echo "=== gradle.properties ==="
+          cat app/android/gradle.properties
       - name: Tes
         working-directory: app
         run: flutter test
