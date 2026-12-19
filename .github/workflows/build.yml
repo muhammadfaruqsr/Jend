@@ -190,8 +190,9 @@ jobs:
 
           String norm(String s) => s.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
 
-          // Baris dengan jam: aplikasi+waktu+nominal sudah cukup unik. Tanpa jam (wondr): ikutkan judul.
-          String keyOf(Tx t) => '${t.app}|${t.date.millisecondsSinceEpoch}|${t.amount}|${t.hasTime ? '' : norm(t.title)}';
+          // Aplikasi sengaja tidak masuk kunci: screenshot yang terpotong bisa gagal dikenali aplikasinya.
+          // Baris dengan jam: waktu+nominal sudah cukup unik. Tanpa jam (wondr): ikutkan judul.
+          String keyOf(Tx t) => '${t.date.millisecondsSinceEpoch}|${t.amount}|${t.hasTime ? '' : norm(t.title)}';
 
           // shortcut: tumpang tindih antar screenshot dihitung sebagai jumlah terbanyak per kunci;
           // dua transaksi identik di screenshot berbeda yang tidak tumpang tindih bisa terbaca satu. Upgrade bila perlu.
@@ -252,8 +253,8 @@ jobs:
                 });
 
             static Future<int> count(Tx t) async {
-              final w = t.hasTime ? 'app=? AND ts=? AND amount=?' : 'app=? AND ts=? AND amount=? AND lower(title)=?';
-              final a = [t.app, t.date.millisecondsSinceEpoch, t.amount, if (!t.hasTime) t.title.toLowerCase().trim()];
+              final w = t.hasTime ? 'ts=? AND amount=?' : 'ts=? AND amount=? AND lower(title)=?';
+              final a = [t.date.millisecondsSinceEpoch, t.amount, if (!t.hasTime) t.title.toLowerCase().trim()];
               return Sqflite.firstIntValue(await (await d).rawQuery('SELECT COUNT(*) FROM tx WHERE $w', a)) ?? 0;
             }
 
