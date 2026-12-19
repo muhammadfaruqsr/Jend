@@ -655,7 +655,7 @@ jobs:
         run: flutter test
       - name: Build APK
         working-directory: app
-        run: flutter build apk --release
+        run: flutter build apk --release --no-shrink
       - name: Rilis APK
         env:
           GH_TOKEN: ${{ github.token }}
