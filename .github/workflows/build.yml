@@ -22,12 +22,12 @@ jobs:
         run: |
           flutter create --org id.jend --project-name jend_finance --platforms=android app
           rm -f app/test/widget_test.dart
-          mkdir -p app/lib app/test
+          mkdir -p app/lib app/test app/assets/fonts
           cat > app/pubspec.yaml <<'JEND_EOF_0'
           name: jend_finance
-          description: JEND FINANCE v0.2 baca screenshot riwayat transaksi
+          description: JEND FINANCE v0.3 jurnal, kategori, kantong
           publish_to: none
-          version: 0.2.0+2
+          version: 0.3.0+3
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -60,22 +60,27 @@ jobs:
           }
 
           class Tx {
+            int? id;
             String app;
             String title;
             String detail;
             DateTime date;
             bool hasTime;
             int amount; // bertanda: + masuk, - keluar
+            String cat;
             bool dateUnsure;
             bool signUnsure;
+            bool catEdited = false;
             bool pick = true;
             Tx({
+              this.id,
               required this.app,
               required this.title,
               required this.detail,
               required this.date,
               required this.hasTime,
               required this.amount,
+              required this.cat,
               this.dateUnsure = false,
               this.signUnsure = false,
             });
@@ -181,6 +186,7 @@ jobs:
                 date: when ?? cur ?? DateTime(today.year, today.month, today.day),
                 hasTime: when != null,
                 amount: (sign == '+' ? 1 : -1) * n, // tanpa tanda dianggap keluar, ditandai agar dicek
+                cat: categorize(title, detail),
                 dateUnsure: when == null && (cur == null || unsure),
                 signUnsure: sign == null,
               ));
@@ -210,6 +216,49 @@ jobs:
             return best;
           }
 
+          // ---- kategori ----
+          const kCats = ['Makan', 'Transport', 'Jajan', 'Tagihan', 'Belanja', 'Utang', 'Transfer', 'Tunai', 'Biaya', 'Bunga', 'Lainnya'];
+          const kBudgetCats = ['Makan', 'Transport', 'Jajan', 'Tagihan', 'Belanja', 'Lainnya'];
+
+          // shortcut: tebakan dari kata kunci; koreksi pengguna disimpan sebagai aturan dan menang atas tebakan.
+          final _catRules = <(String, RegExp)>[
+            ('Utang', RegExp(r'spinjam|spaylater|pinjam|cicilan')),
+            ('Biaya', RegExp(r'^biaya|admin|bi-?fast')),
+            ('Bunga', RegExp(r'\bbunga\b')),
+            ('Tunai', RegExp(r'tarik tunai')),
+            ('Tagihan', RegExp(r'\bpln\b|listrik|token|pulsa|paket data|internet|indihome|bpjs|pdam|telkom|tagihan|wifi')),
+            ('Transport', RegExp(r'spbu|pertamina|bensin|parkir|\btol\b|gojek|grab|\bkrl\b|\bkai\b|transjakarta|ojek|\bbbm\b')),
+            ('Belanja', RegExp(r'indomaret|\bidm\b|alfamart|shopee|tokopedia|lazada|minimarket|supermarket')),
+            ('Jajan', RegExp(r'juice|\bjus\b|cilok|kopi|coffee|boba|donat|roti|kelapa|snack|jajan|minuman')),
+            ('Makan', RegExp(r'warung|waroeng|warteg|resto|bakso|\bmie\b|nasi|ayam|soto|sate|makan|kfc|mcd|geprek|padang|seblak')),
+            ('Transfer', RegExp(r'transfer')),
+          ];
+
+          String categorize(String title, String detail) {
+            final s = '$title | $detail'.toLowerCase();
+            for (final r in _catRules) {
+              if (r.$2.hasMatch(s)) return r.$1;
+            }
+            return 'Lainnya';
+          }
+
+          String ruleKey(Tx t) => norm('${t.title} | ${t.detail}');
+
+          // ---- hitungan ----
+          bool sameMonth(DateTime a, DateTime b) => a.year == b.year && a.month == b.month;
+
+          // Pinjaman cair (Utang masuk) bukan penghasilan.
+          bool isIncome(Tx t) => t.amount > 0 && t.cat != 'Utang';
+
+          int spentIn(List<Tx> txs, String cat, DateTime m) {
+            var s = 0;
+            for (final t in txs) {
+              if (t.cat == cat && t.amount < 0 && sameMonth(t.date, m)) s -= t.amount;
+            }
+            return s;
+          }
+
+          // ---- format ----
           String rp(int n) {
             final s = n.abs().toString();
             final b = StringBuffer();
@@ -220,10 +269,19 @@ jobs:
             return '${n < 0 ? '-' : '+'}Rp$b';
           }
 
+          String rupiah(int n) => rp(n.abs()).substring(1);
+
           String fmt(DateTime d, bool time) {
             String p(int x) => x.toString().padLeft(2, '0');
             return '${p(d.day)}/${p(d.month)}/${d.year}${time ? ' ${p(d.hour)}:${p(d.minute)}' : ''}';
           }
+
+          const _bulan = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+          const _hari = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu'];
+
+          String namaBulan(DateTime d) => '${_bulan[d.month - 1]} ${d.year}';
+
+          String fmtLong(DateTime d) => '${_hari[d.weekday - 1]}, ${d.day} ${_bulan[d.month - 1]} ${d.year}';
           JEND_EOF_2
           cat > app/lib/db.dart <<'JEND_EOF_3'
           import 'package:sqflite/sqflite.dart';
@@ -234,23 +292,76 @@ jobs:
 
             static Future<Database> get d async => _d ??= await openDatabase(
                   '${await getDatabasesPath()}/jend.db',
-                  version: 1,
-                  onCreate: (db, v) => db.execute(
-                      'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER)'),
+                  version: 2,
+                  onCreate: (db, v) async {
+                    await db.execute(
+                        'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER, cat TEXT)');
+                    await _extra(db);
+                  },
+                  onUpgrade: (db, o, n) async {
+                    if (o < 2) {
+                      await db.execute('ALTER TABLE tx ADD COLUMN cat TEXT');
+                      await _extra(db);
+                    }
+                  },
                 );
 
-            static Future<List<Map<String, Object?>>> all() async => (await d).query('tx', orderBy: 'ts DESC, id DESC');
+            static Future<void> _extra(Database db) async {
+              await db.execute('CREATE TABLE budget(cat TEXT PRIMARY KEY, lim INTEGER)');
+              await db.execute('CREATE TABLE rule(k TEXT PRIMARY KEY, cat TEXT)');
+            }
 
-            static Future<void> del(int id) async => (await d).delete('tx', where: 'id=?', whereArgs: [id]);
+            static Tx _tx(Map<String, Object?> r) {
+              final title = r['title'] as String? ?? '';
+              final detail = r['detail'] as String? ?? '';
+              return Tx(
+                id: r['id'] as int,
+                app: r['app'] as String? ?? '?',
+                title: title,
+                detail: detail,
+                date: DateTime.fromMillisecondsSinceEpoch(r['ts'] as int),
+                hasTime: r['has_time'] == 1,
+                amount: r['amount'] as int,
+                cat: (r['cat'] as String?) ?? categorize(title, detail),
+              );
+            }
 
-            static Future<void> add(Tx t) async => (await d).insert('tx', {
+            static Map<String, Object?> _map(Tx t) => {
                   'app': t.app,
                   'ts': t.date.millisecondsSinceEpoch,
                   'has_time': t.hasTime ? 1 : 0,
                   'title': t.title,
                   'detail': t.detail,
                   'amount': t.amount,
-                });
+                  'cat': t.cat,
+                };
+
+            static Future<List<Tx>> all() async =>
+                [for (final r in await (await d).query('tx', orderBy: 'ts DESC, id DESC')) _tx(r)];
+
+            static Future<void> del(int id) async => (await d).delete('tx', where: 'id=?', whereArgs: [id]);
+
+            static Future<void> add(Tx t) async => (await d).insert('tx', _map(t));
+
+            static Future<void> update(Tx t) async => (await d).update('tx', _map(t), where: 'id=?', whereArgs: [t.id]);
+
+            static Future<Map<String, int>> budgets() async =>
+                {for (final r in await (await d).query('budget')) r['cat'] as String: r['lim'] as int};
+
+            static Future<void> setBudget(String cat, int lim) async {
+              final db = await d;
+              if (lim <= 0) {
+                await db.delete('budget', where: 'cat=?', whereArgs: [cat]);
+              } else {
+                await db.insert('budget', {'cat': cat, 'lim': lim}, conflictAlgorithm: ConflictAlgorithm.replace);
+              }
+            }
+
+            static Future<Map<String, String>> rules() async =>
+                {for (final r in await (await d).query('rule')) r['k'] as String: r['cat'] as String};
+
+            static Future<void> setRule(Tx t) async =>
+                (await d).insert('rule', {'k': ruleKey(t), 'cat': t.cat}, conflictAlgorithm: ConflictAlgorithm.replace);
 
             static Future<int> count(Tx t) async {
               final w = t.hasTime ? 'ts=? AND amount=?' : 'ts=? AND amount=? AND lower(title)=?';
@@ -260,17 +371,190 @@ jobs:
 
             // Gabung hasil semua screenshot, buang yang tumpang tindih dan yang sudah tersimpan.
             static Future<List<Tx>> fresh(List<List<Tx>> imgs) async {
+              final rl = await rules();
               final out = <Tx>[];
               for (final v in bestPerKey(imgs).values) {
                 final have = await count(v.first);
                 if (v.length > have) out.addAll(v.skip(have));
+              }
+              for (final t in out) {
+                final l = rl[ruleKey(t)];
+                if (l != null) t.cat = l;
               }
               out.sort((a, b) => b.date.compareTo(a.date));
               return out;
             }
           }
           JEND_EOF_3
-          cat > app/lib/main.dart <<'JEND_EOF_4'
+          cat > app/lib/ui.dart <<'JEND_EOF_4'
+          import 'package:flutter/material.dart';
+
+          const ink = Color(0xFF252525);
+          const paper = Color(0xFFF8F5ED);
+          const white = Color(0xFFFFFDF7);
+          const pink = Color(0xFFF4A9B8);
+          const blue = Color(0xFFA9D3F2);
+          const yellow = Color(0xFFF9DB68);
+          const green = Color(0xFFB9DDB5);
+          const hijau = Color(0xFF2E7D32);
+          const merah = Color(0xFFC62828);
+
+          const h1 = TextStyle(fontSize: 30, fontWeight: FontWeight.w700, color: ink);
+          const h2 = TextStyle(fontSize: 22, color: ink);
+          const small = TextStyle(fontSize: 14, color: Color(0xFF6B6B6B), fontStyle: FontStyle.italic);
+          // Nominal memakai font biasa agar angka mudah dibaca.
+          const numBold = TextStyle(fontFamily: 'Roboto', fontWeight: FontWeight.w700, fontSize: 16, color: ink);
+
+          Color catColor(String c) => switch (c) {
+                'Makan' => pink,
+                'Transport' => blue,
+                'Jajan' => yellow,
+                'Tagihan' => green,
+                'Belanja' => const Color(0xFFF7C59F),
+                'Utang' => const Color(0xFFCDB4DB),
+                _ => const Color(0xFFE3DECF),
+              };
+
+          IconData catIcon(String c) => switch (c) {
+                'Makan' => Icons.restaurant,
+                'Transport' => Icons.directions_bus,
+                'Jajan' => Icons.local_cafe,
+                'Tagihan' => Icons.bolt,
+                'Belanja' => Icons.shopping_bag,
+                'Utang' => Icons.request_quote,
+                'Transfer' => Icons.swap_horiz,
+                'Tunai' => Icons.payments,
+                'Biaya' => Icons.receipt_long,
+                'Bunga' => Icons.savings,
+                _ => Icons.category,
+              };
+
+          class _PaperPainter extends CustomPainter {
+            const _PaperPainter();
+            @override
+            void paint(Canvas c, Size s) {
+              final line = Paint()
+                ..color = const Color(0xFFDCE6F2)
+                ..strokeWidth = 1;
+              for (double y = 40; y < s.height; y += 30) {
+                c.drawLine(Offset(0, y), Offset(s.width, y), line);
+              }
+              c.drawLine(
+                  Offset(36, 0),
+                  Offset(36, s.height),
+                  Paint()
+                    ..color = pink
+                    ..strokeWidth = 1.5);
+            }
+
+            @override
+            bool shouldRepaint(covariant CustomPainter old) => false;
+          }
+
+          // Kertas bergaris dengan garis margin merah.
+          class Paper extends StatelessWidget {
+            final Widget child;
+            const Paper({super.key, required this.child});
+            @override
+            Widget build(BuildContext context) => Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    const CustomPaint(painter: _PaperPainter()),
+                    child,
+                  ],
+                );
+          }
+
+          // Kartu dengan garis tepi tebal dan sedikit miring seperti coretan tangan.
+          class JCard extends StatelessWidget {
+            final Widget child;
+            final double tilt;
+            final VoidCallback? onTap;
+            const JCard({super.key, required this.child, this.tilt = 0, this.onTap});
+            @override
+            Widget build(BuildContext context) => Transform.rotate(
+                  angle: tilt,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Material(
+                      color: white,
+                      clipBehavior: Clip.antiAlias,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        side: const BorderSide(color: ink, width: 2),
+                      ),
+                      child: InkWell(
+                        onTap: onTap,
+                        child: Padding(padding: const EdgeInsets.all(12), child: child),
+                      ),
+                    ),
+                  ),
+                );
+          }
+
+          class CatDot extends StatelessWidget {
+            final String cat;
+            final double size;
+            const CatDot({super.key, required this.cat, this.size = 40});
+            @override
+            Widget build(BuildContext context) => Container(
+                  width: size,
+                  height: size,
+                  decoration: BoxDecoration(
+                    color: catColor(cat),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: ink, width: 2),
+                  ),
+                  child: Icon(catIcon(cat), size: size * 0.5, color: ink),
+                );
+          }
+
+          class _BarPainter extends CustomPainter {
+            final double frac;
+            final Color color;
+            _BarPainter(this.frac, this.color);
+            @override
+            void paint(Canvas c, Size s) {
+              final r = RRect.fromRectAndRadius(Offset.zero & s, Radius.circular(s.height / 2));
+              final f = frac < 0 ? 0.0 : (frac > 1 ? 1.0 : frac);
+              final w = s.width * f;
+              c.save();
+              c.clipRRect(r);
+              c.clipRect(Rect.fromLTWH(0, 0, w, s.height));
+              c.drawRect(Rect.fromLTWH(0, 0, w, s.height), Paint()..color = color);
+              final hatch = Paint()
+                ..color = const Color(0x66252525)
+                ..strokeWidth = 1.5;
+              for (double x = -s.height; x < w; x += 7) {
+                c.drawLine(Offset(x, s.height), Offset(x + s.height, 0), hatch);
+              }
+              c.restore();
+              c.drawRRect(
+                  r,
+                  Paint()
+                    ..style = PaintingStyle.stroke
+                    ..strokeWidth = 2
+                    ..color = ink);
+            }
+
+            @override
+            bool shouldRepaint(covariant _BarPainter old) => old.frac != frac || old.color != color;
+          }
+
+          // Bar berarsir; isinya menunjukkan bagian anggaran yang masih tersisa.
+          class Bar extends StatelessWidget {
+            final double frac;
+            final Color color;
+            const Bar(this.frac, this.color, {super.key});
+            @override
+            Widget build(BuildContext context) => SizedBox(
+                  height: 14,
+                  width: double.infinity,
+                  child: CustomPaint(painter: _BarPainter(frac, color)),
+                );
+          }
+          JEND_EOF_4
+          cat > app/lib/main.dart <<'JEND_EOF_5'
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
           import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
@@ -278,6 +562,7 @@ jobs:
           import 'db.dart';
           import 'mask.dart';
           import 'parse.dart';
+          import 'ui.dart';
 
           void main() => runApp(const JendApp());
 
@@ -289,24 +574,83 @@ jobs:
                   debugShowCheckedModeBanner: false,
                   theme: ThemeData(
                     useMaterial3: true,
-                    colorSchemeSeed: const Color(0xFFF9DB68),
-                    scaffoldBackgroundColor: const Color(0xFFF8F5ED),
+                    fontFamily: 'PatrickHand',
+                    colorSchemeSeed: yellow,
+                    scaffoldBackgroundColor: paper,
                   ),
-                  home: const Home(),
+                  home: const Shell(),
                 );
           }
 
-          const _hijau = Color(0xFF2E7D32);
-          const _merah = Color(0xFFC62828);
-
-          class Home extends StatefulWidget {
-            const Home({super.key});
-            @override
-            State<Home> createState() => _HomeState();
+          // Dialog edit/tambah transaksi. Mengubah [t] langsung bila OK.
+          Future<bool> editTx(BuildContext context, Tx t) async {
+            final judul = TextEditingController(text: t.title);
+            final c = TextEditingController(text: t.amount == 0 ? '' : t.amount.abs().toString());
+            var masuk = t.amount > 0;
+            var d = t.date;
+            var cat = t.cat;
+            final ok = await showDialog<bool>(
+              context: context,
+              builder: (_) => StatefulBuilder(
+                builder: (ctx, set) => AlertDialog(
+                  title: const Text('Transaksi'),
+                  content: SingleChildScrollView(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      TextField(controller: judul, decoration: const InputDecoration(labelText: 'Judul')),
+                      TextField(
+                          controller: c,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: 'Nominal (Rp, angka saja)')),
+                      SwitchListTile(
+                          title: Text(masuk ? 'Pemasukan' : 'Pengeluaran'), value: masuk, onChanged: (v) => set(() => masuk = v)),
+                      DropdownButton<String>(
+                        value: cat,
+                        isExpanded: true,
+                        items: [for (final k in kCats) DropdownMenuItem(value: k, child: Text(k))],
+                        onChanged: (v) => set(() => cat = v ?? cat),
+                      ),
+                      TextButton(
+                        onPressed: () async {
+                          final p = await showDatePicker(
+                              context: ctx, initialDate: d, firstDate: DateTime(2020), lastDate: DateTime(2100));
+                          if (p != null) set(() => d = DateTime(p.year, p.month, p.day, d.hour, d.minute));
+                        },
+                        child: Text('Tanggal: ${fmt(d, false)}'),
+                      ),
+                    ]),
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('OK')),
+                  ],
+                ),
+              ),
+            );
+            if (ok != true) return false;
+            final n = int.tryParse(c.text.trim()) ?? t.amount.abs();
+            t.title = judul.text.trim();
+            t.amount = masuk ? n : -n;
+            t.date = d;
+            if (cat != t.cat) {
+              t.cat = cat;
+              t.catEdited = true;
+            }
+            t.signUnsure = false;
+            t.dateUnsure = false;
+            return true;
           }
 
-          class _HomeState extends State<Home> {
-            List<Map<String, Object?>> rows = [];
+          class Shell extends StatefulWidget {
+            const Shell({super.key});
+            @override
+            State<Shell> createState() => _ShellState();
+          }
+
+          class _ShellState extends State<Shell> {
+            int tab = 0;
+            List<Tx> txs = [];
+            Map<String, int> budgets = {};
+            DateTime month = DateTime(DateTime.now().year, DateTime.now().month);
             bool busy = false;
 
             @override
@@ -316,8 +660,14 @@ jobs:
             }
 
             Future<void> load() async {
-              final r = await Db.all();
-              if (mounted) setState(() => rows = [...r]);
+              final t = await Db.all();
+              final b = await Db.budgets();
+              if (mounted) {
+                setState(() {
+                  txs = t;
+                  budgets = b;
+                });
+              }
             }
 
             Future<void> pick() async {
@@ -353,56 +703,267 @@ jobs:
               }
             }
 
-            @override
-            Widget build(BuildContext context) {
-              var masuk = 0, keluar = 0;
-              for (final r in rows) {
-                final a = r['amount'] as int;
-                if (a > 0) {
-                  masuk += a;
-                } else {
-                  keluar += a;
-                }
+            Future<void> catat() async {
+              final n = DateTime.now();
+              final t = Tx(
+                  app: 'Manual',
+                  title: '',
+                  detail: '',
+                  date: DateTime(n.year, n.month, n.day),
+                  hasTime: false,
+                  amount: 0,
+                  cat: 'Lainnya');
+              if (!await editTx(context, t) || t.amount == 0) return;
+              if (t.catEdited && t.title.isNotEmpty) await Db.setRule(t);
+              await Db.add(t);
+              load();
+            }
+
+            Future<void> atur() async {
+              final cs = {for (final c in kBudgetCats) c: TextEditingController(text: budgets[c]?.toString() ?? '')};
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Batas bulanan (Rp)'),
+                  content: SingleChildScrollView(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      for (final c in kBudgetCats)
+                        TextField(
+                            controller: cs[c],
+                            keyboardType: TextInputType.number,
+                            decoration: InputDecoration(labelText: c, hintText: 'kosongkan = tanpa kantong')),
+                    ]),
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              for (final c in kBudgetCats) {
+                await Db.setBudget(c, int.tryParse(cs[c]!.text.trim()) ?? 0);
               }
-              return Scaffold(
-                appBar: AppBar(title: const Text('JEND FINANCE'), backgroundColor: Colors.transparent),
-                body: ListView(
-                  padding: const EdgeInsets.all(12),
+              load();
+            }
+
+            double fracOf(String c, DateTime m) {
+              final lim = budgets[c]!;
+              return lim == 0 ? 0.0 : (lim - spentIn(txs, c, m)) / lim;
+            }
+
+            Widget baris(String l, String v, Color c) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(children: [
+                    Text(l, style: h2),
+                    const Spacer(),
+                    Text(v, style: numBold.copyWith(color: c)),
+                  ]),
+                );
+
+            Widget beranda() {
+              final now = DateTime.now();
+              final cur = DateTime(now.year, now.month);
+              final inMonth = txs.where((t) => sameMonth(t.date, cur)).toList();
+              final masuk = inMonth.where(isIncome).fold<int>(0, (a, t) => a + t.amount);
+              final keluar = inMonth.where((t) => t.amount < 0).fold<int>(0, (a, t) => a - t.amount);
+              final cats = [for (final c in kBudgetCats) if (budgets.containsKey(c)) c];
+              return Paper(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
                   children: [
-                    Card(
-                      child: ListTile(
-                        title: Text('Masuk ${rp(masuk)}  \u2022  Keluar ${rp(keluar)}'),
-                        subtitle: Text('${rows.length} transaksi tercatat \u2022 geser ke samping untuk menghapus'),
-                      ),
-                    ),
-                    FilledButton.icon(
-                      onPressed: busy ? null : pick,
-                      icon: busy
-                          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.photo_library),
-                      label: Text(busy ? 'Membaca...' : 'Pilih screenshot riwayat'),
-                    ),
+                    const Text('Halo, Jenderal Faruq', style: h1),
+                    Text(fmtLong(now), style: small),
                     const SizedBox(height: 8),
-                    for (final r in rows)
-                      Dismissible(
-                        key: ValueKey(r['id']),
-                        background: Container(color: Colors.red.shade100),
-                        onDismissed: (_) {
-                          setState(() => rows.removeWhere((x) => x['id'] == r['id']));
-                          Db.del(r['id'] as int);
-                        },
-                        child: Card(
-                          child: ListTile(
-                            dense: true,
-                            title: Text((r['title'] as String).isEmpty ? '${r['detail']}' : '${r['title']}'),
-                            subtitle: Text(
-                                '${r['detail']} \u2022 ${fmt(DateTime.fromMillisecondsSinceEpoch(r['ts'] as int), r['has_time'] == 1)} \u2022 ${r['app']}'),
-                            trailing: Text(rp(r['amount'] as int),
-                                style: TextStyle(fontWeight: FontWeight.bold, color: (r['amount'] as int) > 0 ? _hijau : _merah)),
+                    JCard(
+                      tilt: 0.004,
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('Bulan ini \u2022 ${namaBulan(cur)}', style: small),
+                        baris('Masuk', rupiah(masuk), hijau),
+                        baris('Keluar', rupiah(keluar), merah),
+                        const Divider(color: ink),
+                        baris('Selisih', rp(masuk - keluar), masuk - keluar >= 0 ? hijau : merah),
+                      ]),
+                    ),
+                    JCard(
+                      tilt: -0.004,
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Row(children: [
+                          const Text('Kantong', style: h2),
+                          const Spacer(),
+                          TextButton(onPressed: () => setState(() => tab = 1), child: const Text('Lihat')),
+                        ]),
+                        if (cats.isEmpty) const Text('Belum ada batas. Atur di tab Kantong.', style: small),
+                        for (final c in cats.take(3))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Row(children: [
+                              CatDot(cat: c, size: 28),
+                              const SizedBox(width: 8),
+                              Expanded(child: Bar(fracOf(c, cur), catColor(c))),
+                              const SizedBox(width: 8),
+                              Text(rupiah(budgets[c]! - spentIn(txs, c, cur)), style: numBold.copyWith(fontSize: 13)),
+                            ]),
+                          ),
+                      ]),
+                    ),
+                    JCard(
+                      tilt: 0.004,
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        const Text('Terakhir', style: h2),
+                        if (txs.isEmpty) const Text('Belum ada transaksi. Ketuk tombol kuning untuk membaca screenshot.', style: small),
+                        for (final t in txs.take(5))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Row(children: [
+                              CatDot(cat: t.cat, size: 28),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(t.title.isEmpty ? t.detail : t.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              Text(rp(t.amount), style: numBold.copyWith(fontSize: 14, color: t.amount > 0 ? hijau : merah)),
+                            ]),
+                          ),
+                      ]),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget kantongCard(String c, int i) {
+              final lim = budgets[c]!;
+              final sp = spentIn(txs, c, month);
+              final sisa = lim - sp;
+              return JCard(
+                tilt: i.isEven ? 0.004 : -0.004,
+                child: Row(children: [
+                  CatDot(cat: c, size: 46),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Row(children: [
+                        Text(c, style: h2),
+                        const Spacer(),
+                        Text(sisa < 0 ? 'Lewat ${rupiah(-sisa)}' : rupiah(sisa), style: numBold.copyWith(color: sisa < 0 ? merah : ink)),
+                      ]),
+                      Text('sisa dari ${rupiah(lim)} \u2022 terpakai ${rupiah(sp)}', style: small),
+                      const SizedBox(height: 8),
+                      Bar(fracOf(c, month), catColor(c)),
+                    ]),
+                  ),
+                ]),
+              );
+            }
+
+            Widget kantong() {
+              final cats = [for (final c in kBudgetCats) if (budgets.containsKey(c)) c];
+              return Paper(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
+                  children: [
+                    Row(children: [
+                      const Text('Kantong', style: h1),
+                      const Spacer(),
+                      TextButton(onPressed: atur, child: const Text('Atur')),
+                    ]),
+                    Row(children: [
+                      IconButton(
+                          onPressed: () => setState(() => month = DateTime(month.year, month.month - 1)),
+                          icon: const Icon(Icons.chevron_left)),
+                      Text(namaBulan(month), style: h2),
+                      IconButton(
+                          onPressed: () => setState(() => month = DateTime(month.year, month.month + 1)),
+                          icon: const Icon(Icons.chevron_right)),
+                    ]),
+                    if (cats.isEmpty)
+                      const JCard(child: Text('Belum ada kantong. Ketuk "Atur" untuk menetapkan batas bulanan per kategori.')),
+                    for (var i = 0; i < cats.length; i++) kantongCard(cats[i], i),
+                  ],
+                ),
+              );
+            }
+
+            Widget riwayat() => Paper(
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
+                    children: [
+                      const Text('Riwayat', style: h1),
+                      const Text('Ketuk untuk edit \u2022 geser untuk hapus', style: small),
+                      if (txs.isEmpty) const JCard(child: Text('Belum ada transaksi.')),
+                      for (var i = 0; i < txs.length; i++)
+                        Dismissible(
+                          key: ValueKey(txs[i].id),
+                          background: Container(color: const Color(0xFFFFCDD2)),
+                          onDismissed: (_) {
+                            final id = txs[i].id!;
+                            setState(() => txs.removeAt(i));
+                            Db.del(id);
+                          },
+                          child: JCard(
+                            tilt: i.isEven ? 0.003 : -0.003,
+                            onTap: () async {
+                              final t = txs[i];
+                              if (await editTx(context, t)) {
+                                await Db.update(t);
+                                if (t.catEdited) await Db.setRule(t);
+                                t.catEdited = false;
+                                load();
+                              }
+                            },
+                            child: Row(children: [
+                              CatDot(cat: txs[i].cat, size: 36),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                  Text(txs[i].title.isEmpty ? txs[i].detail : txs[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2.copyWith(fontSize: 18)),
+                                  Text('${txs[i].detail} \u2022 ${fmt(txs[i].date, txs[i].hasTime)} \u2022 ${txs[i].cat}',
+                                      maxLines: 1, overflow: TextOverflow.ellipsis, style: small.copyWith(fontSize: 12)),
+                                ]),
+                              ),
+                              Text(rp(txs[i].amount), style: numBold.copyWith(fontSize: 14, color: txs[i].amount > 0 ? hijau : merah)),
+                            ]),
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
+                );
+
+            Widget nav(IconData ic, String l, VoidCallback onTap, {bool on = false}) => InkWell(
+                  onTap: onTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(ic, color: on ? ink : Colors.black45),
+                      Text(l, style: TextStyle(fontSize: 12, color: on ? ink : Colors.black54)),
+                    ]),
+                  ),
+                );
+
+            @override
+            Widget build(BuildContext context) {
+              final pages = [beranda(), kantong(), riwayat()];
+              return Scaffold(
+                body: SafeArea(child: pages[tab]),
+                floatingActionButton: FloatingActionButton(
+                  onPressed: busy ? null : pick,
+                  backgroundColor: yellow,
+                  elevation: 0,
+                  shape: const CircleBorder(side: BorderSide(color: ink, width: 2)),
+                  child: busy
+                      ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: ink))
+                      : const Icon(Icons.document_scanner, color: ink),
+                ),
+                floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+                bottomNavigationBar: BottomAppBar(
+                  color: white,
+                  shape: const CircularNotchedRectangle(),
+                  notchMargin: 6,
+                  child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
+                    nav(Icons.home_outlined, 'Beranda', () => setState(() => tab = 0), on: tab == 0),
+                    nav(Icons.wallet, 'Kantong', () => setState(() => tab = 1), on: tab == 1),
+                    const SizedBox(width: 48),
+                    nav(Icons.history, 'Riwayat', () => setState(() => tab = 2), on: tab == 2),
+                    nav(Icons.add_circle_outline, 'Catat', catat),
+                  ]),
                 ),
               );
             }
@@ -418,55 +979,10 @@ jobs:
           }
 
           class _ReviewState extends State<Review> {
-            Future<void> edit(Tx t) async {
-              final c = TextEditingController(text: t.amount.abs().toString());
-              var masuk = t.amount > 0;
-              var d = t.date;
-              await showDialog<void>(
-                context: context,
-                builder: (_) => StatefulBuilder(
-                  builder: (ctx, set) => AlertDialog(
-                    title: const Text('Edit transaksi'),
-                    content: Column(mainAxisSize: MainAxisSize.min, children: [
-                      TextField(
-                          controller: c,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Nominal (Rp, angka saja)')),
-                      SwitchListTile(
-                          title: Text(masuk ? 'Pemasukan' : 'Pengeluaran'), value: masuk, onChanged: (v) => set(() => masuk = v)),
-                      TextButton(
-                        onPressed: () async {
-                          final p = await showDatePicker(
-                              context: ctx, initialDate: d, firstDate: DateTime(2020), lastDate: DateTime(2100));
-                          if (p != null) set(() => d = DateTime(p.year, p.month, p.day, d.hour, d.minute));
-                        },
-                        child: Text('Tanggal: ${fmt(d, false)}'),
-                      ),
-                    ]),
-                    actions: [
-                      TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
-                      FilledButton(
-                        onPressed: () {
-                          final n = int.tryParse(c.text) ?? t.amount.abs();
-                          setState(() {
-                            t.amount = masuk ? n : -n;
-                            t.date = d;
-                            t.signUnsure = false;
-                            t.dateUnsure = false;
-                          });
-                          Navigator.pop(ctx);
-                        },
-                        child: const Text('OK'),
-                      ),
-                    ],
-                  ),
-                ),
-              );
-            }
-
             Future<void> save() async {
               for (final t in widget.txs.where((t) => t.pick)) {
                 await Db.add(t);
+                if (t.catEdited) await Db.setRule(t);
               }
               if (mounted) Navigator.pop(context, true);
             }
@@ -493,20 +1009,23 @@ jobs:
                                   'Coba "Salin teks mentah" lalu kirim ke Claude.'),
                             ),
                           )
-                        : ListView(children: [
-                            for (final t in widget.txs)
-                              ListTile(
-                                leading: Checkbox(value: t.pick, onChanged: (v) => setState(() => t.pick = v ?? false)),
-                                title: Text(t.title.isEmpty ? t.detail : t.title),
-                                subtitle: Text('${t.detail} \u2022 ${fmt(t.date, t.hasTime)} \u2022 ${t.app}'
-                                    '${t.dateUnsure ? '\n\u26a0 tanggal belum pasti, ketuk untuk cek' : ''}'
-                                    '${t.signUnsure ? '\n\u26a0 masuk/keluar belum pasti, ketuk untuk cek' : ''}'),
-                                isThreeLine: t.dateUnsure || t.signUnsure,
-                                trailing: Text(rp(t.amount),
-                                    style: TextStyle(fontWeight: FontWeight.bold, color: t.amount > 0 ? _hijau : _merah)),
-                                onTap: () => edit(t),
-                              ),
-                          ]),
+                        : Paper(
+                            child: ListView(padding: const EdgeInsets.only(left: 40), children: [
+                              for (final t in widget.txs)
+                                ListTile(
+                                  leading: Checkbox(value: t.pick, onChanged: (v) => setState(() => t.pick = v ?? false)),
+                                  title: Text(t.title.isEmpty ? t.detail : t.title),
+                                  subtitle: Text('${t.detail} \u2022 ${fmt(t.date, t.hasTime)} \u2022 ${t.cat}'
+                                      '${t.dateUnsure ? '\n\u26a0 tanggal belum pasti, ketuk untuk cek' : ''}'
+                                      '${t.signUnsure ? '\n\u26a0 masuk/keluar belum pasti, ketuk untuk cek' : ''}'),
+                                  isThreeLine: t.dateUnsure || t.signUnsure,
+                                  trailing: Text(rp(t.amount), style: numBold.copyWith(color: t.amount > 0 ? hijau : merah)),
+                                  onTap: () async {
+                                    if (await editTx(context, t)) setState(() {});
+                                  },
+                                ),
+                            ]),
+                          ),
                   ),
                   SafeArea(
                     child: Padding(
@@ -522,8 +1041,8 @@ jobs:
               );
             }
           }
-          JEND_EOF_4
-          cat > app/test/mask_test.dart <<'JEND_EOF_5'
+          JEND_EOF_5
+          cat > app/test/mask_test.dart <<'JEND_EOF_6'
           import 'package:flutter_test/flutter_test.dart';
           import 'package:jend_finance/mask.dart';
 
@@ -533,8 +1052,8 @@ jobs:
               expect(maskDigits('no 123 Rp1500000'), 'no 123 Rp1500000');
             });
           }
-          JEND_EOF_5
-          cat > app/test/parse_test.dart <<'JEND_EOF_6'
+          JEND_EOF_6
+          cat > app/test/parse_test.dart <<'JEND_EOF_7'
           import 'package:flutter_test/flutter_test.dart';
           import 'package:jend_finance/parse.dart';
 
@@ -647,8 +1166,68 @@ jobs:
               expect(rp(-3010000), '-Rp3.010.000');
               expect(rp(4), '+Rp4');
             });
+
+            test('kategori otomatis dari data nyata', () {
+              final k = <List<String>>[
+                ['Pembayaran QRIS', 'BAHARI JUICE - BEKASI', 'Jajan'],
+                ['Pembayaran QRIS', 'WAROENG HORE - KAB. SUMEDANG', 'Makan'],
+                ['Pembayaran QRIS', 'SPBU TOMO 34.453.24 - SUMEDANG', 'Transport'],
+                ['Pembayaran QRIS', 'QRIS INDOMARET TANGERANG ID', 'Belanja'],
+                ['QRIS IDM T5D4 LEGOK 2', 'Pembayaran', 'Belanja'],
+                ['Pln Prabayar 50000', 'Tagihan - PLN Prabayar', 'Tagihan'],
+                ['SPinjam', 'Transfer', 'Utang'],
+                ['Virtual Account', 'SPINJAM-MXXXXXXXXXXXXXXXXXXXXXXXXXI', 'Utang'],
+                ['Virtual Account', 'SHOPEE-FXXXXXXXXXXXXXXXXX5/EXXXX...', 'Belanja'],
+                ['Biaya', 'TRANSFER BI-FAST', 'Biaya'],
+                ['Tarik Tunai', 'ATM KCP TANJUNG SARI 3', 'Tunai'],
+                ['Bunga Tabungan', 'Bunga', 'Bunga'],
+                ['Erna Nurfadilah', 'Transfer', 'Transfer'],
+                ['Pembayaran QRIS', 'DIAN KUNCI - SUMEDANG (KAB)', 'Lainnya'],
+                ['Pembayaran QRIS', 'CILOK MANIA - SUMEDANG', 'Jajan'],
+                ['Pembayaran QRIS', 'CENTRAL KELAPA TANJUNGSAR - SUME...', 'Jajan'],
+              ];
+              for (final r in k) {
+                expect(categorize(r[0], r[1]), r[2], reason: '${r[0]} | ${r[1]}');
+              }
+            });
+
+            test('parser mengisi kategori', () {
+              final t = parseRows(sea).txs;
+              expect(t[0].cat, 'Tagihan');
+              expect(t[3].cat, 'Utang');
+            });
+
+            test('pinjaman cair bukan pemasukan; terpakai per kategori per bulan', () {
+              Tx x(int a, String c, DateTime d) =>
+                  Tx(app: 'x', title: '', detail: '', date: d, hasTime: false, amount: a, cat: c);
+              final des = DateTime(2026, 12, 5);
+              final txs = [
+                x(-20000, 'Jajan', des),
+                x(-10000, 'Jajan', DateTime(2026, 12, 20)),
+                x(-5000, 'Jajan', DateTime(2026, 11, 30)),
+                x(-7000, 'Makan', des),
+                x(3069000, 'Utang', des),
+                x(430000, 'Transfer', des),
+              ];
+              expect(spentIn(txs, 'Jajan', DateTime(2026, 12)), 30000);
+              expect(spentIn(txs, 'Makan', DateTime(2026, 12)), 7000);
+              expect(isIncome(txs[4]), false);
+              expect(isIncome(txs[5]), true);
+            });
+
+            test('format rupiah dan tanggal', () {
+              expect(rupiah(-1500000), 'Rp1.500.000');
+              expect(namaBulan(DateTime(2026, 12, 20)), 'Desember 2026');
+              expect(fmtLong(DateTime(2026, 12, 20)), 'Minggu, 20 Desember 2026');
+            });
           }
-          JEND_EOF_6
+          JEND_EOF_7
+          # Font tulisan tangan (Patrick Hand, lisensi OFL). Gagal unduh: pakai font bawaan.
+          if curl -fsSL --retry 3 -m 60 -o app/assets/fonts/PatrickHand-Regular.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/patrickhand/PatrickHand-Regular.ttf; then
+            printf '  fonts:\n    - family: PatrickHand\n      fonts:\n        - asset: assets/fonts/PatrickHand-Regular.ttf\n' >> app/pubspec.yaml
+          else
+            echo "Font gagal diunduh, memakai font bawaan"
+          fi
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' app/android/app/build.gradle.kts app/android/app/build.gradle 2>/dev/null || true
           printf '\nshrink=false\n' >> app/android/gradle.properties
           mkdir -p ~/.gradle/init.d
@@ -659,6 +1238,17 @@ jobs:
               }
           }
           JEND_GRADLE
+      - name: Kunci tanda tangan tetap (supaya update bisa menimpa versi lama)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: jend-debug-keystore-v1
+      - name: Buat kunci kalau belum ada
+        run: |
+          if [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
       - name: Tes
         working-directory: app
         run: flutter test
@@ -677,6 +1267,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.2-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "JEND v0.2 build ${{ github.run_number }}" \
-            --notes "Baca screenshot riwayat transaksi"
+          gh release create "v0.3-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "JEND v0.3 build ${{ github.run_number }}" \
+            --notes "Jurnal, kategori, kantong"
