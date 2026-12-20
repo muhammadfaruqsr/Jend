@@ -83,12 +83,14 @@ jobs:
           String kataBayar(bool owe) => owe ? 'Dicicil! Satu langkah lebih ringan.' : 'Dicatat. Semoga cepat balik semua.';
 
           String kataTercapai(bool done) => done ? 'Yeay, tercapai! Dicoret, tapi tetap dikenang.' : 'Oke, dibuka lagi. Semangat!';
+
+          String kataTarik(String nama) => 'Ditarik dari $nama. Semoga memang kepepet, Jend.';
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.8 jurnal tulisan tangan
+          description: BankRuq v0.9 jurnal tulisan tangan
           publish_to: none
-          version: 0.8.0+8
+          version: 0.9.0+9
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -353,6 +355,22 @@ jobs:
 
           int wishLeft(Wish w) => w.target > w.saved ? w.target - w.saved : 0;
 
+          class Pot {
+            int? id;
+            String name;
+            bool darurat;
+            int saved;
+            int target; // 0 = tanpa target
+            Pot({this.id, required this.name, required this.darurat, this.saved = 0, this.target = 0});
+          }
+
+          double potFrac(Pot p) => p.target <= 0 ? 0.0 : (p.saved / p.target).clamp(0.0, 1.0).toDouble();
+
+          // shortcut: daftar kantong buatan sendiri disimpan global (diisi Shell.load); pindah ke state jika ada layar lain yang butuh.
+          final List<String> customCats = [];
+          List<String> get allCats => [...kCats, ...customCats];
+          List<String> get kantongCats => [...kBudgetCats, ...customCats];
+
           // ---- format ----
           String rp(int n) {
             final s = n.abs().toString();
@@ -387,13 +405,14 @@ jobs:
 
             static Future<Database> get d async => _d ??= await openDatabase(
                   '${await getDatabasesPath()}/jend.db',
-                  version: 4,
+                  version: 5,
                   onCreate: (db, v) async {
                     await db.execute(
                         'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER, cat TEXT)');
                     await _extra(db);
                     await _wish(db);
                     await _v4(db);
+                    await _v5(db);
                   },
                   onUpgrade: (db, o, n) async {
                     if (o < 2) {
@@ -407,6 +426,7 @@ jobs:
                       await db.execute('ALTER TABLE wish ADD COLUMN note TEXT');
                     }
                     if (o < 4) await _v4(db);
+                    if (o < 5) await _v5(db);
                   },
                 );
 
@@ -418,6 +438,43 @@ jobs:
             static Future<void> _wish(Database db) async =>
                 db.execute(
                     'CREATE TABLE wish(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, target INTEGER, saved INTEGER, done INTEGER DEFAULT 0, note TEXT)');
+
+            static Future<void> _v5(Database db) async {
+              await db.execute('CREATE TABLE pot(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, darurat INTEGER, saved INTEGER, target INTEGER)');
+              await db.execute('CREATE TABLE custom(name TEXT PRIMARY KEY)');
+            }
+
+            static Future<List<Pot>> pots() async => [
+                  for (final r in await (await d).query('pot', orderBy: 'id'))
+                    Pot(
+                        id: r['id'] as int,
+                        name: r['name'] as String? ?? '',
+                        darurat: r['darurat'] == 1,
+                        saved: r['saved'] as int? ?? 0,
+                        target: r['target'] as int? ?? 0)
+                ];
+
+            static Map<String, Object?> _pm(Pot p) => {'name': p.name, 'darurat': p.darurat ? 1 : 0, 'saved': p.saved, 'target': p.target};
+
+            static Future<void> addPot(Pot p) async => (await d).insert('pot', _pm(p));
+
+            static Future<void> updatePot(Pot p) async => (await d).update('pot', _pm(p), where: 'id=?', whereArgs: [p.id]);
+
+            static Future<void> delPot(int id) async => (await d).delete('pot', where: 'id=?', whereArgs: [id]);
+
+            static Future<List<String>> customs() async =>
+                [for (final r in await (await d).query('custom', orderBy: 'rowid')) r['name'] as String];
+
+            static Future<void> addCustom(String name) async =>
+                (await d).insert('custom', {'name': name}, conflictAlgorithm: ConflictAlgorithm.ignore);
+
+            // Transaksi lama tetap membawa nama kategorinya; hanya kantong, batas, dan nama tampilan yang dihapus.
+            static Future<void> delCustom(String name) async {
+              final db = await d;
+              await db.delete('custom', where: 'name=?', whereArgs: [name]);
+              await db.delete('budget', where: 'cat=?', whereArgs: [name]);
+              await db.delete('alias', where: 'cat=?', whereArgs: [name]);
+            }
 
             static Future<void> _v4(Database db) async {
               await db.execute('CREATE TABLE debt(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, total INTEGER, paid INTEGER, owe INTEGER)');
@@ -694,6 +751,24 @@ jobs:
                 );
           }
 
+          // Bar + dua angka kecil di bawahnya: kiri (sisa/terkumpul), kanan (batas/target).
+          class BarKet extends StatelessWidget {
+            final double frac;
+            final Color color;
+            final String kiri;
+            final String kanan;
+            const BarKet(this.frac, this.color, this.kiri, this.kanan, {super.key});
+            @override
+            Widget build(BuildContext context) {
+              const st = TextStyle(fontSize: 11, color: Color(0xFF6B6B6B));
+              return Column(children: [
+                Bar(frac, color),
+                const SizedBox(height: 2),
+                Row(children: [Text(kiri, style: st), const Spacer(), Text(kanan, style: st)]),
+              ]);
+            }
+          }
+
           class _BarPainter extends CustomPainter {
             final double frac;
             final Color color;
@@ -775,6 +850,7 @@ jobs:
             var masuk = t.amount > 0;
             var d = t.date;
             var cat = t.cat;
+            final opts = allCats.contains(t.cat) ? allCats : [...allCats, t.cat];
             final ok = await showDialog<bool>(
               context: context,
               builder: (_) => StatefulBuilder(
@@ -792,7 +868,7 @@ jobs:
                       DropdownButton<String>(
                         value: cat,
                         isExpanded: true,
-                        items: [for (final k in kCats) DropdownMenuItem(value: k, child: Text(k))],
+                        items: [for (final k in opts) DropdownMenuItem(value: k, child: Text(k))],
                         onChanged: (v) => set(() => cat = v ?? cat),
                       ),
                       TextButton(
@@ -837,6 +913,8 @@ jobs:
             List<Tx> txs = [];
             Map<String, int> budgets = {};
             List<Wish> wishes = [];
+            List<Pot> pots = [];
+            static const _ch = MethodChannel('bankruq/share');
             List<Debt> debts = [];
             Map<String, String> alias = {};
             DateTime month = DateTime(DateTime.now().year, DateTime.now().month);
@@ -846,6 +924,10 @@ jobs:
             void initState() {
               super.initState();
               load();
+              _ch.setMethodCallHandler((c) async {
+                if (c.method == 'shared') await scan([for (final p in (c.arguments as List)) p as String]);
+              });
+              initShare();
             }
 
             Future<void> load() async {
@@ -854,6 +936,10 @@ jobs:
               final w = await Db.wishes();
               final dl = await Db.debts();
               final al = await Db.aliases();
+              final po = await Db.pots();
+              customCats
+                ..clear()
+                ..addAll(await Db.customs());
               if (mounted) {
                 setState(() {
                   txs = t;
@@ -861,23 +947,37 @@ jobs:
                   wishes = w;
                   debts = dl;
                   alias = al;
+                  pots = po;
                 });
               }
             }
 
             void say(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
 
+            // Gambar yang dibagikan dari aplikasi lain (menu Bagikan) masuk lewat sini.
+            Future<void> initShare() async {
+              try {
+                final l = await _ch.invokeMethod<List<dynamic>>('initial');
+                if (l != null && l.isNotEmpty) await scan(l.cast<String>());
+              } catch (_) {}
+            }
+
             Future<void> pick() async {
               final files = await ImagePicker().pickMultiImage();
               if (files.isEmpty) return;
+              await scan([for (final f in files) f.path]);
+            }
+
+            Future<void> scan(List<String> paths) async {
+              if (busy) return;
               setState(() => busy = true);
               try {
                 final rec = TextRecognizer(script: TextRecognitionScript.latin);
                 final imgs = <List<Tx>>[];
                 final raw = StringBuffer();
                 DateTime? carry;
-                for (final f in files) {
-                  final res = await rec.processImage(InputImage.fromFilePath(f.path));
+                for (final f in paths) {
+                  final res = await rec.processImage(InputImage.fromFilePath(f));
                   final lns = [
                     for (final b in res.blocks)
                       for (final l in b.lines) Ln(l.text, l.boundingBox.top, l.boundingBox.bottom, l.boundingBox.left)
@@ -893,7 +993,7 @@ jobs:
                 final fresh = await Db.fresh(imgs);
                 if (!mounted) return;
                 final saved = await Navigator.push<int>(
-                    context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), files.length)));
+                    context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), paths.length)));
                 if (saved != null) {
                   load();
                   say(kataSimpan(saved));
@@ -920,14 +1020,14 @@ jobs:
             }
 
             Future<void> atur() async {
-              final cs = {for (final c in kBudgetCats) c: TextEditingController(text: budgets[c]?.toString() ?? '')};
+              final cs = {for (final c in kantongCats) c: TextEditingController(text: budgets[c]?.toString() ?? '')};
               final ok = await showDialog<bool>(
                 context: context,
                 builder: (ctx) => AlertDialog(
                   title: const Text('Batas bulanan (Rp)'),
                   content: SingleChildScrollView(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      for (final c in kBudgetCats)
+                      for (final c in kantongCats)
                         TextField(
                             controller: cs[c],
                             keyboardType: TextInputType.number,
@@ -941,7 +1041,7 @@ jobs:
                 ),
               );
               if (ok != true) return;
-              for (final c in kBudgetCats) {
+              for (final c in kantongCats) {
                 await Db.setBudget(c, int.tryParse(cs[c]!.text.trim()) ?? 0);
               }
               load();
@@ -967,7 +1067,7 @@ jobs:
               final inMonth = txs.where((t) => sameMonth(t.date, cur)).toList();
               final masuk = inMonth.where(isIncome).fold<int>(0, (a, t) => a + t.amount);
               final keluar = inMonth.where(isExpense).fold<int>(0, (a, t) => a - t.amount);
-              final cats = [for (final c in kBudgetCats) if (budgets.containsKey(c)) c];
+              final cats = [for (final c in kantongCats) if (budgets.containsKey(c)) c];
               return Paper(
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
@@ -1014,6 +1114,34 @@ jobs:
                           ),
                       ]),
                     ),
+                    if (pots.isNotEmpty)
+                      JCard(
+                        tilt: 0.004,
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          Row(children: [
+                            const Text('Tabungan', style: h2),
+                            const Spacer(),
+                            Text(rupiah(pots.fold<int>(0, (a, p) => a + p.saved)), style: numBold),
+                          ]),
+                          for (final p in pots.take(3))
+                            Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Row(children: [
+                                Icon(p.darurat ? Icons.health_and_safety : Icons.savings, size: 22),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                    Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                                    if (p.target > 0)
+                                      BarKet(potFrac(p), p.darurat ? pink : green, rupiah(p.saved), rupiah(p.target))
+                                    else
+                                      Text(rupiah(p.saved), style: small),
+                                  ]),
+                                ),
+                              ]),
+                            ),
+                        ]),
+                      ),
                     JCard(
                       tilt: 0.004,
                       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1038,8 +1166,7 @@ jobs:
 
             Widget kantongCard(String c, int i) {
               final lim = budgets[c]!;
-              final sp = spentIn(txs, c, month);
-              final sisa = lim - sp;
+              final sisa = lim - spentIn(txs, c, month);
               return JCard(
                 tilt: i.isEven ? 0.004 : -0.004,
                 onTap: () => editKantong(c),
@@ -1048,15 +1175,9 @@ jobs:
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Row(children: [
-                        Text(nm(c), style: h2),
-                        const Spacer(),
-                        Text(sisa < 0 ? 'Lewat ${rupiah(-sisa)}' : rupiah(sisa), style: numBold.copyWith(color: sisa < 0 ? merah : ink)),
-                      ]),
-                      Text('sisa dari ${rupiah(lim)} \u2022 terpakai ${rupiah(sp)}', style: small),
-                      Text(komentarKantong(fracOf(c, month)), style: small.copyWith(color: ink)),
-                      const SizedBox(height: 8),
-                      Bar(fracOf(c, month), catColor(c)),
+                      Text(nm(c), style: h2),
+                      const SizedBox(height: 6),
+                      BarKet(fracOf(c, month), catColor(c), sisa < 0 ? 'Lewat ${rupiah(-sisa)}' : rupiah(sisa), rupiah(lim)),
                     ]),
                   ),
                 ]),
@@ -1064,7 +1185,7 @@ jobs:
             }
 
             Widget kantong() {
-              final cats = [for (final c in kBudgetCats) if (budgets.containsKey(c)) c];
+              final cats = [for (final c in kantongCats) if (budgets.containsKey(c)) c];
               return Paper(
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
@@ -1072,6 +1193,7 @@ jobs:
                     Row(children: [
                       const Text('Kantong', style: h1),
                       const Spacer(),
+                      TextButton(onPressed: tambahKantong, child: const Text('Tambah')),
                       TextButton(onPressed: atur, child: const Text('Atur')),
                     ]),
                     Row(children: [
@@ -1086,6 +1208,7 @@ jobs:
                     if (cats.isEmpty)
                       const JCard(child: Text('Belum ada kantong. Ketuk "Atur" untuk menetapkan batas bulanan. Ketuk kartu kantong untuk ganti nama.')),
                     for (var i = 0; i < cats.length; i++) kantongCard(cats[i], i),
+                    ...potSection(),
                     ...debtSection('Utang kita', true),
                     ...debtSection('Piutang (uang kita yang diutangin)', false),
                   ],
@@ -1334,6 +1457,7 @@ jobs:
             Future<void> editKantong(String c) async {
               final n = TextEditingController(text: nm(c));
               final l = TextEditingController(text: budgets[c]?.toString() ?? '');
+              var hapus = false;
               final ok = await showDialog<bool>(
                 context: context,
                 builder: (ctx) => AlertDialog(
@@ -1343,16 +1467,159 @@ jobs:
                     TextField(controller: l, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Batas bulanan (Rp)')),
                   ]),
                   actions: [
+                    if (customCats.contains(c))
+                      TextButton(
+                          onPressed: () {
+                            hapus = true;
+                            Navigator.pop(ctx, false);
+                          },
+                          child: const Text('Hapus')),
                     TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
                     FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
                   ],
                 ),
               );
+              if (hapus) {
+                await Db.delCustom(c);
+                load();
+                return;
+              }
               if (ok != true) return;
               await Db.setAlias(c, n.text.trim());
               await Db.setBudget(c, int.tryParse(l.text.trim()) ?? 0);
               load();
             }
+
+            Future<void> tambahKantong() async {
+              final n = TextEditingController();
+              final l = TextEditingController();
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Kantong baru'),
+                  content: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(controller: n, decoration: const InputDecoration(labelText: 'Nama kantong')),
+                    TextField(controller: l, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Batas bulanan (Rp)')),
+                  ]),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Buat')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              final nama = n.text.trim();
+              final lim = int.tryParse(l.text.trim()) ?? 0;
+              if (nama.isEmpty || lim <= 0) {
+                say('Isi nama dan batasnya dulu ya, Jend.');
+                return;
+              }
+              if (allCats.any((x) => x.toLowerCase() == nama.toLowerCase())) {
+                say('Nama itu sudah ada. Pakai nama lain.');
+                return;
+              }
+              await Db.addCustom(nama);
+              await Db.setBudget(nama, lim);
+              load();
+              say('Kantong "$nama" jadi. Isi dengan bijak, Jend.');
+            }
+
+            // ---- tabungan & dana darurat ----
+            Future<void> editPot(Pot p) async {
+              final baru = p.id == null;
+              final nm = TextEditingController(text: p.name);
+              final tg = TextEditingController(text: p.target == 0 ? '' : p.target.toString());
+              final sv = TextEditingController(text: p.saved == 0 ? '' : p.saved.toString());
+              var dr = p.darurat;
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (_) => StatefulBuilder(
+                  builder: (ctx, set) => AlertDialog(
+                    title: Text(baru ? 'Kantong tabungan baru' : 'Edit tabungan'),
+                    content: SingleChildScrollView(
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        TextField(controller: nm, decoration: const InputDecoration(labelText: 'Nama (mis. Tabunganku)')),
+                        SwitchListTile(title: const Text('Dana darurat'), value: dr, onChanged: (v) => set(() => dr = v)),
+                        TextField(
+                            controller: tg,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'Target (Rp)', hintText: 'kosongkan = tanpa target')),
+                        TextField(controller: sv, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Saldo sekarang (Rp)')),
+                      ]),
+                    ),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                      FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+                    ],
+                  ),
+                ),
+              );
+              if (ok != true) return;
+              p.name = nm.text.trim();
+              p.darurat = dr;
+              p.target = int.tryParse(tg.text.trim()) ?? 0;
+              p.saved = int.tryParse(sv.text.trim()) ?? 0;
+              if (p.name.isEmpty) return;
+              if (baru) {
+                await Db.addPot(p);
+              } else {
+                await Db.updatePot(p);
+              }
+              load();
+            }
+
+            Future<void> setorPot(Pot p, int sign) async {
+              final n = await tanyaNominal(sign > 0 ? 'Setor ke ${p.name}' : 'Tarik dari ${p.name}');
+              if (n <= 0) return;
+              p.saved = p.saved + sign * n;
+              if (p.saved < 0) p.saved = 0;
+              await Db.updatePot(p);
+              load();
+              say(sign > 0 ? kataSetor(p.name) : kataTarik(p.name));
+            }
+
+            List<Widget> potSection() => [
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    Expanded(child: Text('Tabungan & Dana Darurat', style: h1.copyWith(fontSize: 22))),
+                    TextButton(onPressed: () => editPot(Pot(name: '', darurat: false)), child: const Text('Tambah')),
+                  ]),
+                  if (pots.isEmpty) const JCard(child: Text('Belum ada. Bikin kantong tabungan atau dana darurat dulu, Jend.')),
+                  for (var i = 0; i < pots.length; i++)
+                    Dismissible(
+                      key: ValueKey('p${pots[i].id}'),
+                      background: Container(color: const Color(0xFFFFCDD2)),
+                      onDismissed: (_) {
+                        final id = pots[i].id!;
+                        setState(() => pots.removeAt(i));
+                        Db.delPot(id);
+                      },
+                      child: JCard(
+                        tilt: i.isEven ? 0.004 : -0.004,
+                        onTap: () => editPot(pots[i]),
+                        child: Row(children: [
+                          CircleAvatar(
+                              radius: 22,
+                              backgroundColor: pots[i].darurat ? pink : green,
+                              child: Icon(pots[i].darurat ? Icons.health_and_safety : Icons.savings, color: ink)),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Row(children: [
+                                Expanded(child: Text(pots[i].name, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2)),
+                                TextButton(onPressed: () => setorPot(pots[i], 1), child: const Text('+ Setor')),
+                                TextButton(onPressed: () => setorPot(pots[i], -1), child: const Text('Tarik')),
+                              ]),
+                              if (pots[i].target > 0)
+                                BarKet(potFrac(pots[i]), pots[i].darurat ? pink : green, rupiah(pots[i].saved), rupiah(pots[i].target))
+                              else
+                                Text(rupiah(pots[i].saved), style: numBold),
+                            ]),
+                          ),
+                        ]),
+                      ),
+                    ),
+                ];
 
             Widget riwayat() => Paper(
                   child: ListView(
@@ -1736,6 +2003,18 @@ jobs:
               expect(komentarImpian(Wish(name: 'x', target: 100, saved: 80)).contains('Dikit'), true);
               expect(komentarUtang(Debt(who: 'x', total: 10, paid: 10, owe: true)).contains('Lunas'), true);
               expect(komentarUtang(Debt(who: 'x', total: 10, paid: 1, owe: false)).contains('Tagih'), true);
+            });
+
+            test('tabungan: progres dan daftar kantong', () {
+              final p = Pot(name: 'Darurat', darurat: true, saved: 500000, target: 2000000);
+              expect(potFrac(p), 0.25);
+              expect(potFrac(Pot(name: 'x', darurat: false, saved: 5)), 0.0);
+              customCats
+                ..clear()
+                ..add('Hobi');
+              expect(allCats.contains('Hobi'), true);
+              expect(kantongCats.last, 'Hobi');
+              customCats.clear();
             });
 
             test('format rupiah dan tanggal', () {
@@ -2154,6 +2433,79 @@ jobs:
           assert t != s, 'label tidak ditemukan'
           open(p, 'w').write(t)
           JEND_PY
+          python3 - <<'JEND_PY2'
+          p = 'app/android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          f = '<intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="image/*"/></intent-filter>\n<intent-filter><action android:name="android.intent.action.SEND_MULTIPLE"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="image/*"/></intent-filter>\n'
+          t = s.replace('</activity>', f + '</activity>', 1)
+          assert t != s, 'activity tidak ditemukan'
+          open(p, 'w').write(t)
+          JEND_PY2
+          KT=$(find app/android/app/src/main -name MainActivity.kt | head -1)
+          test -n "$KT"
+          PKG=$(grep -m1 '^package ' "$KT")
+          { echo "$PKG"; cat <<'JEND_KT'
+
+          import android.content.Intent
+          import android.net.Uri
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+
+          class MainActivity : FlutterActivity() {
+              private var channel: MethodChannel? = null
+              private var pending: List<String> = emptyList()
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  pending = readShare(intent)
+                  val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "bankruq/share")
+                  ch.setMethodCallHandler { call, result ->
+                      if (call.method == "initial") {
+                          val p = pending
+                          pending = emptyList()
+                          result.success(p)
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+                  channel = ch
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  setIntent(intent)
+                  val p = readShare(intent)
+                  if (p.isNotEmpty()) channel?.invokeMethod("shared", p)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun readShare(i: Intent?): List<String> {
+                  if (i == null) return emptyList()
+                  val uris = ArrayList<Uri>()
+                  if (i.action == Intent.ACTION_SEND) {
+                      val u = i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                      if (u != null) uris.add(u)
+                  } else if (i.action == Intent.ACTION_SEND_MULTIPLE) {
+                      val l = i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                      if (l != null) uris.addAll(l)
+                  }
+                  val out = ArrayList<String>()
+                  for ((n, u) in uris.withIndex()) {
+                      try {
+                          val f = File(cacheDir, "share_" + System.currentTimeMillis() + "_" + n + ".jpg")
+                          contentResolver.openInputStream(u)?.use { ins -> f.outputStream().use { o -> ins.copyTo(o) } }
+                          if (f.length() > 0) out.add(f.absolutePath)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  return out
+              }
+          }
+          JEND_KT
+          } > "$KT.new"
+          mv "$KT.new" "$KT"
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' app/android/app/build.gradle.kts app/android/app/build.gradle 2>/dev/null || true
           printf '\nshrink=false\n' >> app/android/gradle.properties
           mkdir -p ~/.gradle/init.d
@@ -2193,6 +2545,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.8-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.8 build ${{ github.run_number }}" \
-            --notes "BankRuq: suara teman keuangan (caption gaul)"
+          gh release create "v0.9-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.9 build ${{ github.run_number }}" \
+            --notes "BankRuq: tabungan + dana darurat, tambah kantong, terima share gambar"
