@@ -650,6 +650,7 @@ jobs:
           }
           JEND_EOF_6
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' app/android/app/build.gradle.kts app/android/app/build.gradle 2>/dev/null || true
+          printf '\nshrink=false\n' >> app/android/gradle.properties
           mkdir -p ~/.gradle/init.d
           cat > ~/.gradle/init.d/nolint.gradle <<'JEND_GRADLE'
           allprojects {
@@ -663,7 +664,15 @@ jobs:
         run: flutter test
       - name: Build APK
         working-directory: app
-        run: flutter build apk --release --no-shrink
+        run: |
+          # Maven Central kadang membalas 429 ke IP runner GitHub; ulangi sampai 3 kali
+          for i in 1 2 3; do
+            flutter build apk --release && exit 0
+            echo "Percobaan $i gagal, menunggu lalu mengulang"
+            (cd android && ./gradlew --stop) || true
+            sleep 90
+          done
+          exit 1
       - name: Rilis APK
         env:
           GH_TOKEN: ${{ github.token }}
