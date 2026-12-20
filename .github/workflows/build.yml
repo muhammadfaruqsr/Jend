@@ -88,9 +88,9 @@ jobs:
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.9 jurnal tulisan tangan
+          description: BankRuq v0.10 jurnal tulisan tangan
           publish_to: none
-          version: 0.9.0+9
+          version: 0.10.0+10
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -354,6 +354,32 @@ jobs:
           double wishFrac(Wish w) => w.target <= 0 ? 0.0 : (w.saved / w.target).clamp(0.0, 1.0).toDouble();
 
           int wishLeft(Wish w) => w.target > w.saved ? w.target - w.saved : 0;
+
+          // Filter riwayat. per: semua|bulan|tahun|tanggal. Pindah (antar rekening sendiri) tidak masuk/keluar.
+          List<Tx> filterTx(List<Tx> l, {String per = 'semua', DateTime? ref, DateTime? from, DateTime? to}) {
+            bool ok(Tx t) {
+              switch (per) {
+                case 'bulan':
+                  return ref != null && sameMonth(t.date, ref);
+                case 'tahun':
+                  return ref != null && t.date.year == ref.year;
+                case 'tanggal':
+                  if (from == null || to == null) return true;
+                  final d = DateTime(t.date.year, t.date.month, t.date.day);
+                  return !d.isBefore(from) && !d.isAfter(to);
+                default:
+                  return true;
+              }
+            }
+
+            return [for (final t in l) if (ok(t)) t];
+          }
+
+          List<Tx> byJenis(List<Tx> l, String jenis) => switch (jenis) {
+                'masuk' => l.where(isIncome).toList(),
+                'keluar' => l.where(isExpense).toList(),
+                _ => l,
+              };
 
           class Pot {
             int? id;
@@ -914,6 +940,11 @@ jobs:
             Map<String, int> budgets = {};
             List<Wish> wishes = [];
             List<Pot> pots = [];
+            String per = 'semua';
+            String jenis = 'semua';
+            DateTime ref = DateTime(DateTime.now().year, DateTime.now().month);
+            DateTime? from;
+            DateTime? to;
             static const _ch = MethodChannel('bankruq/share');
             List<Debt> debts = [];
             Map<String, String> alias = {};
@@ -1061,6 +1092,24 @@ jobs:
                   ]),
                 );
 
+            Widget ringkasDebt(bool owe) {
+              final l = [for (final d in debts) if (d.owe == owe) d];
+              if (l.isEmpty) return const SizedBox.shrink();
+              final tot = l.fold<int>(0, (a, d) => a + d.total);
+              final paid = l.fold<int>(0, (a, d) => a + (d.paid > d.total ? d.total : d.paid));
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(children: [
+                  Row(children: [
+                    Text(owe ? 'Utang kita' : 'Piutang', style: small.copyWith(color: ink)),
+                    const Spacer(),
+                    Text('sisa ${rupiah(tot - paid)}', style: numBold.copyWith(fontSize: 14)),
+                  ]),
+                  BarKet(tot == 0 ? 0.0 : paid / tot, owe ? const Color(0xFFCDB4DB) : green, '${owe ? 'dibayar' : 'diterima'} ${rupiah(paid)}', rupiah(tot)),
+                ]),
+              );
+            }
+
             Widget beranda() {
               final now = DateTime.now();
               final cur = DateTime(now.year, now.month);
@@ -1078,7 +1127,6 @@ jobs:
                       const Text('BankRuq', style: h1),
                     ]),
                     const SizedBox(height: 4),
-                    Text('Halo, Jenderal Faruq \u2022 ${fmtLong(now)}', style: small),
                     Text(sapaan(now), style: small.copyWith(color: ink)),
                     const SizedBox(height: 8),
                     JCard(
@@ -1140,6 +1188,15 @@ jobs:
                                 ),
                               ]),
                             ),
+                        ]),
+                      ),
+                    if (debts.isNotEmpty)
+                      JCard(
+                        tilt: -0.004,
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          const Text('Utang & Piutang', style: h2),
+                          ringkasDebt(true),
+                          ringkasDebt(false),
                         ]),
                       ),
                     JCard(
@@ -1621,54 +1678,117 @@ jobs:
                     ),
                 ];
 
-            Widget riwayat() => Paper(
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
-                    children: [
-                      Row(children: [
-                        const Text('Riwayat', style: h1),
-                        const Spacer(),
-                        TextButton.icon(onPressed: catat, icon: const Icon(Icons.add), label: const Text('Catat')),
-                      ]),
-                      const Text('Ketuk untuk edit \u2022 geser untuk hapus', style: small),
-                      if (txs.isEmpty) const JCard(child: Text('Sepi banget. Scan screenshot dulu, Jend, biar buku ini ada isinya.')),
-                      for (var i = 0; i < txs.length; i++)
-                        Dismissible(
-                          key: ValueKey(txs[i].id),
-                          background: Container(color: const Color(0xFFFFCDD2)),
-                          onDismissed: (_) {
-                            final id = txs[i].id!;
-                            setState(() => txs.removeAt(i));
-                            Db.del(id);
-                          },
-                          child: JCard(
-                            tilt: i.isEven ? 0.003 : -0.003,
-                            onTap: () async {
-                              final t = txs[i];
-                              if (await editTx(context, t)) {
-                                await Db.update(t);
-                                if (t.catEdited) await Db.setRule(t);
-                                t.catEdited = false;
-                                load();
-                              }
-                            },
-                            child: Row(children: [
-                              CatDot(cat: txs[i].cat, size: 36),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                                  Text(txs[i].title.isEmpty ? txs[i].detail : txs[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2.copyWith(fontSize: 18)),
-                                  Text('${txs[i].detail} \u2022 ${fmt(txs[i].date, txs[i].hasTime)} \u2022 ${txs[i].cat}',
-                                      maxLines: 1, overflow: TextOverflow.ellipsis, style: small.copyWith(fontSize: 12)),
-                                ]),
-                              ),
-                              Text(rp(txs[i].amount), style: numBold.copyWith(fontSize: 14, color: txs[i].amount > 0 ? hijau : merah)),
-                            ]),
-                          ),
-                        ),
-                    ],
-                  ),
+            Widget chip(String label, bool on, VoidCallback f) => ChoiceChip(
+                  label: Text(label),
+                  selected: on,
+                  selectedColor: yellow,
+                  side: const BorderSide(color: ink),
+                  onSelected: (_) => f(),
                 );
+
+            Widget navTahunBulan(String teks, {bool bulan = true}) => Row(children: [
+                  IconButton(
+                      onPressed: () => setState(() => ref = bulan ? DateTime(ref.year, ref.month - 1) : DateTime(ref.year - 1, ref.month)),
+                      icon: const Icon(Icons.chevron_left)),
+                  Text(teks, style: h2),
+                  IconButton(
+                      onPressed: () => setState(() => ref = bulan ? DateTime(ref.year, ref.month + 1) : DateTime(ref.year + 1, ref.month)),
+                      icon: const Icon(Icons.chevron_right)),
+                ]);
+
+            Future<void> pilihTanggal() async {
+              final r = await showDateRangePicker(
+                context: context,
+                firstDate: DateTime(2020),
+                lastDate: DateTime(2100),
+                initialDateRange: from != null && to != null ? DateTimeRange(start: from!, end: to!) : null,
+              );
+              if (r == null) return;
+              setState(() {
+                per = 'tanggal';
+                from = DateTime(r.start.year, r.start.month, r.start.day);
+                to = DateTime(r.end.year, r.end.month, r.end.day);
+              });
+            }
+
+            Widget riwayat() {
+              final base = filterTx(txs, per: per, ref: ref, from: from, to: to);
+              final l = byJenis(base, jenis);
+              final masuk = base.where(isIncome).fold<int>(0, (a, t) => a + t.amount);
+              final keluar = base.where(isExpense).fold<int>(0, (a, t) => a - t.amount);
+              return Paper(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
+                  children: [
+                    Row(children: [
+                      const Text('Riwayat', style: h1),
+                      const Spacer(),
+                      TextButton.icon(onPressed: catat, icon: const Icon(Icons.add), label: const Text('Catat')),
+                    ]),
+                    const Text('Ketuk untuk edit \u2022 geser untuk hapus', style: small),
+                    Wrap(spacing: 6, children: [
+                      chip('Semua', per == 'semua', () => setState(() => per = 'semua')),
+                      chip('Bulan', per == 'bulan', () => setState(() => per = 'bulan')),
+                      chip('Tahun', per == 'tahun', () => setState(() => per = 'tahun')),
+                      chip('Tanggal', per == 'tanggal', pilihTanggal),
+                    ]),
+                    if (per == 'bulan') navTahunBulan(namaBulan(ref)),
+                    if (per == 'tahun') navTahunBulan('${ref.year}', bulan: false),
+                    if (per == 'tanggal' && from != null && to != null) Text('${fmt(from!, false)} s/d ${fmt(to!, false)}', style: small),
+                    Wrap(spacing: 6, children: [
+                      chip('Semua', jenis == 'semua', () => setState(() => jenis = 'semua')),
+                      chip('Masuk', jenis == 'masuk', () => setState(() => jenis = 'masuk')),
+                      chip('Keluar', jenis == 'keluar', () => setState(() => jenis = 'keluar')),
+                    ]),
+                    if (per != 'semua')
+                      JCard(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          baris('Masuk', rupiah(masuk), hijau),
+                          baris('Keluar', rupiah(keluar), merah),
+                          const Divider(color: ink),
+                          baris('Selisih', rp(masuk - keluar), masuk - keluar >= 0 ? hijau : merah),
+                          Text('${l.length} transaksi', style: small),
+                        ]),
+                      ),
+                    if (l.isEmpty) JCard(child: Text(txs.isEmpty ? 'Sepi banget. Scan screenshot dulu, Jend, biar buku ini ada isinya.' : 'Tidak ada transaksi di filter ini.')),
+                    for (var i = 0; i < l.length; i++)
+                      Dismissible(
+                        key: ValueKey(l[i].id),
+                        background: Container(color: const Color(0xFFFFCDD2)),
+                        onDismissed: (_) {
+                          final id = l[i].id!;
+                          setState(() => txs.removeWhere((x) => x.id == id));
+                          Db.del(id);
+                        },
+                        child: JCard(
+                          tilt: i.isEven ? 0.003 : -0.003,
+                          onTap: () async {
+                            final t = l[i];
+                            if (await editTx(context, t)) {
+                              await Db.update(t);
+                              if (t.catEdited) await Db.setRule(t);
+                              t.catEdited = false;
+                              load();
+                            }
+                          },
+                          child: Row(children: [
+                            CatDot(cat: l[i].cat, size: 36),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                Text(l[i].title.isEmpty ? l[i].detail : l[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2.copyWith(fontSize: 18)),
+                                Text('${l[i].detail} \u2022 ${fmt(l[i].date, l[i].hasTime)} \u2022 ${l[i].cat}',
+                                    maxLines: 1, overflow: TextOverflow.ellipsis, style: small.copyWith(fontSize: 12)),
+                              ]),
+                            ),
+                            Text(rp(l[i].amount), style: numBold.copyWith(fontSize: 14, color: l[i].amount > 0 ? hijau : merah)),
+                          ]),
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            }
 
             Widget nav(IconData ic, String l, VoidCallback onTap, {bool on = false}) => InkWell(
                   onTap: onTap,
@@ -2015,6 +2135,25 @@ jobs:
               expect(allCats.contains('Hobi'), true);
               expect(kantongCats.last, 'Hobi');
               customCats.clear();
+            });
+
+            test('filter riwayat: periode dan jenis', () {
+              Tx x(int a, String c, DateTime d) =>
+                  Tx(app: 'x', title: '', detail: '', date: d, hasTime: false, amount: a, cat: c);
+              final l = [
+                x(-10000, 'Jajan', DateTime(2026, 12, 20)),
+                x(500000, 'Transfer', DateTime(2026, 12, 1)),
+                x(-200000, 'Pindah', DateTime(2026, 12, 16)),
+                x(3000000, 'Utang', DateTime(2026, 11, 30)),
+                x(-5000, 'Makan', DateTime(2025, 12, 20)),
+              ];
+              expect(filterTx(l).length, 5);
+              expect(filterTx(l, per: 'bulan', ref: DateTime(2026, 12)).length, 3);
+              expect(filterTx(l, per: 'tahun', ref: DateTime(2026, 1)).length, 4);
+              expect(filterTx(l, per: 'tanggal', from: DateTime(2026, 12, 1), to: DateTime(2026, 12, 16)).length, 2);
+              expect(byJenis(l, 'masuk').length, 1);
+              expect(byJenis(l, 'keluar').length, 2);
+              expect(byJenis(l, 'semua').length, 5);
             });
 
             test('format rupiah dan tanggal', () {
@@ -2545,6 +2684,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.9-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.9 build ${{ github.run_number }}" \
-            --notes "BankRuq: tabungan + dana darurat, tambah kantong, terima share gambar"
+          gh release create "v0.10-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.10 build ${{ github.run_number }}" \
+            --notes "BankRuq: filter riwayat, utang/piutang di dashboard"
