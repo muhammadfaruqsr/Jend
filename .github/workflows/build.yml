@@ -25,9 +25,9 @@ jobs:
           mkdir -p app/lib app/test app/assets/fonts
           cat > app/pubspec.yaml <<'JEND_EOF_0'
           name: jend_finance
-          description: BankRuq v0.6 jurnal tulisan tangan
+          description: BankRuq v0.7 jurnal tulisan tangan
           publish_to: none
-          version: 0.6.0+6
+          version: 0.7.0+7
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -267,10 +267,26 @@ jobs:
           class Wish {
             int? id;
             String name;
-            int target;
+            String note;
+            int target; // 0 = impian bukan uang
             int saved;
-            Wish({this.id, required this.name, required this.target, this.saved = 0});
+            bool done;
+            Wish({this.id, required this.name, required this.target, this.saved = 0, this.note = '', this.done = false});
           }
+
+          // owe=true: utang kita; false: piutang (uang kita yang diutangin).
+          class Debt {
+            int? id;
+            String who;
+            int total;
+            int paid;
+            bool owe;
+            Debt({this.id, required this.who, required this.total, this.paid = 0, required this.owe});
+          }
+
+          double debtFrac(Debt d) => d.total <= 0 ? 0.0 : (d.paid / d.total).clamp(0.0, 1.0).toDouble();
+
+          int debtLeft(Debt d) => d.total > d.paid ? d.total - d.paid : 0;
 
           double wishFrac(Wish w) => w.target <= 0 ? 0.0 : (w.saved / w.target).clamp(0.0, 1.0).toDouble();
 
@@ -310,19 +326,26 @@ jobs:
 
             static Future<Database> get d async => _d ??= await openDatabase(
                   '${await getDatabasesPath()}/jend.db',
-                  version: 3,
+                  version: 4,
                   onCreate: (db, v) async {
                     await db.execute(
                         'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER, cat TEXT)');
                     await _extra(db);
                     await _wish(db);
+                    await _v4(db);
                   },
                   onUpgrade: (db, o, n) async {
                     if (o < 2) {
                       await db.execute('ALTER TABLE tx ADD COLUMN cat TEXT');
                       await _extra(db);
                     }
-                    if (o < 3) await _wish(db);
+                    if (o < 3) {
+                      await _wish(db);
+                    } else if (o < 4) {
+                      await db.execute('ALTER TABLE wish ADD COLUMN done INTEGER DEFAULT 0');
+                      await db.execute('ALTER TABLE wish ADD COLUMN note TEXT');
+                    }
+                    if (o < 4) await _v4(db);
                   },
                 );
 
@@ -332,18 +355,64 @@ jobs:
             }
 
             static Future<void> _wish(Database db) async =>
-                db.execute('CREATE TABLE wish(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, target INTEGER, saved INTEGER)');
+                db.execute(
+                    'CREATE TABLE wish(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, target INTEGER, saved INTEGER, done INTEGER DEFAULT 0, note TEXT)');
+
+            static Future<void> _v4(Database db) async {
+              await db.execute('CREATE TABLE debt(id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, total INTEGER, paid INTEGER, owe INTEGER)');
+              await db.execute('CREATE TABLE alias(cat TEXT PRIMARY KEY, name TEXT)');
+            }
+
+            static Future<List<Debt>> debts() async => [
+                  for (final r in await (await d).query('debt', orderBy: 'id'))
+                    Debt(
+                        id: r['id'] as int,
+                        who: r['who'] as String? ?? '',
+                        total: r['total'] as int? ?? 0,
+                        paid: r['paid'] as int? ?? 0,
+                        owe: r['owe'] == 1)
+                ];
+
+            static Map<String, Object?> _dm(Debt x) => {'who': x.who, 'total': x.total, 'paid': x.paid, 'owe': x.owe ? 1 : 0};
+
+            static Future<void> addDebt(Debt x) async => (await d).insert('debt', _dm(x));
+
+            static Future<void> updateDebt(Debt x) async => (await d).update('debt', _dm(x), where: 'id=?', whereArgs: [x.id]);
+
+            static Future<void> delDebt(int id) async => (await d).delete('debt', where: 'id=?', whereArgs: [id]);
+
+            static Future<Map<String, String>> aliases() async =>
+                {for (final r in await (await d).query('alias')) r['cat'] as String: r['name'] as String};
+
+            // Nama kosong atau sama dengan aslinya = kembali ke nama bawaan.
+            static Future<void> setAlias(String cat, String name) async {
+              final db = await d;
+              if (name.isEmpty || name == cat) {
+                await db.delete('alias', where: 'cat=?', whereArgs: [cat]);
+              } else {
+                await db.insert('alias', {'cat': cat, 'name': name}, conflictAlgorithm: ConflictAlgorithm.replace);
+              }
+            }
 
             static Future<List<Wish>> wishes() async => [
                   for (final r in await (await d).query('wish', orderBy: 'id'))
-                    Wish(id: r['id'] as int, name: r['name'] as String? ?? '', target: r['target'] as int? ?? 0, saved: r['saved'] as int? ?? 0)
+                    Wish(
+                        id: r['id'] as int,
+                        name: r['name'] as String? ?? '',
+                        target: r['target'] as int? ?? 0,
+                        saved: r['saved'] as int? ?? 0,
+                        note: r['note'] as String? ?? '',
+                        done: r['done'] == 1)
                 ];
 
             static Future<void> addWish(Wish w) async =>
-                (await d).insert('wish', {'name': w.name, 'target': w.target, 'saved': w.saved});
+                (await d).insert('wish', _wm(w));
 
             static Future<void> updateWish(Wish w) async =>
-                (await d).update('wish', {'name': w.name, 'target': w.target, 'saved': w.saved}, where: 'id=?', whereArgs: [w.id]);
+                (await d).update('wish', _wm(w), where: 'id=?', whereArgs: [w.id]);
+
+            static Map<String, Object?> _wm(Wish w) =>
+                {'name': w.name, 'target': w.target, 'saved': w.saved, 'done': w.done ? 1 : 0, 'note': w.note};
 
             static Future<void> delWish(int id) async => (await d).delete('wish', where: 'id=?', whereArgs: [id]);
 
@@ -706,6 +775,8 @@ jobs:
             List<Tx> txs = [];
             Map<String, int> budgets = {};
             List<Wish> wishes = [];
+            List<Debt> debts = [];
+            Map<String, String> alias = {};
             DateTime month = DateTime(DateTime.now().year, DateTime.now().month);
             bool busy = false;
 
@@ -719,11 +790,15 @@ jobs:
               final t = await Db.all();
               final b = await Db.budgets();
               final w = await Db.wishes();
+              final dl = await Db.debts();
+              final al = await Db.aliases();
               if (mounted) {
                 setState(() {
                   txs = t;
                   budgets = b;
                   wishes = w;
+                  debts = dl;
+                  alias = al;
                 });
               }
             }
@@ -789,7 +864,7 @@ jobs:
                         TextField(
                             controller: cs[c],
                             keyboardType: TextInputType.number,
-                            decoration: InputDecoration(labelText: c, hintText: 'kosongkan = tanpa kantong')),
+                            decoration: InputDecoration(labelText: nm(c), hintText: 'kosongkan = tanpa kantong')),
                     ]),
                   ),
                   actions: [
@@ -898,13 +973,14 @@ jobs:
               final sisa = lim - sp;
               return JCard(
                 tilt: i.isEven ? 0.004 : -0.004,
+                onTap: () => editKantong(c),
                 child: Row(children: [
                   CatDot(cat: c, size: 46),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Row(children: [
-                        Text(c, style: h2),
+                        Text(nm(c), style: h2),
                         const Spacer(),
                         Text(sisa < 0 ? 'Lewat ${rupiah(-sisa)}' : rupiah(sisa), style: numBold.copyWith(color: sisa < 0 ? merah : ink)),
                       ]),
@@ -938,16 +1014,37 @@ jobs:
                           icon: const Icon(Icons.chevron_right)),
                     ]),
                     if (cats.isEmpty)
-                      const JCard(child: Text('Belum ada kantong. Ketuk "Atur" untuk menetapkan batas bulanan per kategori.')),
+                      const JCard(child: Text('Belum ada kantong. Ketuk "Atur" untuk menetapkan batas bulanan. Ketuk kartu kantong untuk ganti nama.')),
                     for (var i = 0; i < cats.length; i++) kantongCard(cats[i], i),
+                    ...debtSection('Utang kita', true),
+                    ...debtSection('Piutang (uang kita yang diutangin)', false),
                   ],
                 ),
               );
             }
 
+            // Dialog nominal kecil; 0 = batal.
+            Future<int> tanyaNominal(String judul) async {
+              final c = TextEditingController();
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(judul),
+                  content: TextField(
+                      controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Nominal (Rp)')),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('OK')),
+                  ],
+                ),
+              );
+              return ok == true ? (int.tryParse(c.text.trim()) ?? 0) : 0;
+            }
+
             Future<void> editImpian(Wish w) async {
               final baru = w.id == null;
               final nm = TextEditingController(text: w.name);
+              final cat = TextEditingController(text: w.note);
               final tg = TextEditingController(text: w.target == 0 ? '' : w.target.toString());
               final sv = TextEditingController(text: w.saved == 0 ? '' : w.saved.toString());
               final ok = await showDialog<bool>(
@@ -956,11 +1053,12 @@ jobs:
                   title: Text(baru ? 'Impian baru' : 'Edit impian'),
                   content: SingleChildScrollView(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      TextField(controller: nm, decoration: const InputDecoration(labelText: 'Nama impian')),
+                      TextField(controller: nm, decoration: const InputDecoration(labelText: 'Impian (apa saja)')),
+                      TextField(controller: cat, decoration: const InputDecoration(labelText: 'Catatan (opsional)')),
                       TextField(
                           controller: tg,
                           keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(labelText: 'Target (Rp, angka saja)')),
+                          decoration: const InputDecoration(labelText: 'Target uang (Rp)', hintText: 'kosongkan jika bukan uang')),
                       TextField(
                           controller: sv,
                           keyboardType: TextInputType.number,
@@ -975,9 +1073,10 @@ jobs:
               );
               if (ok != true) return;
               w.name = nm.text.trim();
+              w.note = cat.text.trim();
               w.target = int.tryParse(tg.text.trim()) ?? 0;
               w.saved = int.tryParse(sv.text.trim()) ?? 0;
-              if (w.name.isEmpty || w.target <= 0) return;
+              if (w.name.isEmpty) return;
               if (baru) {
                 await Db.addWish(w);
               } else {
@@ -987,21 +1086,8 @@ jobs:
             }
 
             Future<void> setor(Wish w) async {
-              final c = TextEditingController();
-              final ok = await showDialog<bool>(
-                context: context,
-                builder: (ctx) => AlertDialog(
-                  title: Text('Setor ke ${w.name}'),
-                  content: TextField(
-                      controller: c, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Nominal (Rp)')),
-                  actions: [
-                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
-                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Setor')),
-                  ],
-                ),
-              );
-              final n = int.tryParse(c.text.trim()) ?? 0;
-              if (ok != true || n <= 0) return;
+              final n = await tanyaNominal('Setor ke ${w.name}');
+              if (n <= 0) return;
               w.saved += n;
               await Db.updateWish(w);
               load();
@@ -1016,8 +1102,8 @@ jobs:
                         const Spacer(),
                         TextButton(onPressed: () => editImpian(Wish(name: '', target: 0)), child: const Text('Tambah')),
                       ]),
-                      const Text('Ketuk untuk edit \u2022 geser untuk hapus', style: small),
-                      if (wishes.isEmpty) const JCard(child: Text('Belum ada impian. Ketuk "Tambah" untuk mulai menabung.')),
+                      const Text('Centang = tercapai \u2022 ketuk edit \u2022 geser hapus', style: small),
+                      if (wishes.isEmpty) const JCard(child: Text('Belum ada impian. Ketuk "Tambah": boleh uang, boleh bukan.')),
                       for (var i = 0; i < wishes.length; i++)
                         Dismissible(
                           key: ValueKey('w${wishes[i].id}'),
@@ -1032,26 +1118,166 @@ jobs:
                             onTap: () => editImpian(wishes[i]),
                             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                               Row(children: [
-                                Expanded(child: Text(wishes[i].name, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2)),
-                                Text('${(wishFrac(wishes[i]) * 100).floor()}%', style: numBold),
+                                Checkbox(
+                                  value: wishes[i].done,
+                                  activeColor: hijau,
+                                  side: const BorderSide(color: ink, width: 2),
+                                  onChanged: (v) async {
+                                    wishes[i].done = v ?? false;
+                                    await Db.updateWish(wishes[i]);
+                                    load();
+                                  },
+                                ),
+                                Expanded(
+                                  child: Text(wishes[i].name,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: h2.copyWith(
+                                          decoration: wishes[i].done ? TextDecoration.lineThrough : null,
+                                          decorationThickness: 2.5,
+                                          color: wishes[i].done ? Colors.black45 : ink)),
+                                ),
+                                if (wishes[i].target > 0) Text('${(wishFrac(wishes[i]) * 100).floor()}%', style: numBold),
                               ]),
-                              Text(
-                                  wishLeft(wishes[i]) == 0
-                                      ? 'Tercapai! ${rupiah(wishes[i].target)}'
-                                      : '${rupiah(wishes[i].saved)} dari ${rupiah(wishes[i].target)} \u2022 kurang ${rupiah(wishLeft(wishes[i]))}',
-                                  style: small),
-                              const SizedBox(height: 8),
-                              Bar(wishFrac(wishes[i]), i.isEven ? pink : blue),
-                              Align(
-                                alignment: Alignment.centerRight,
-                                child: TextButton(onPressed: () => setor(wishes[i]), child: const Text('+ Setor')),
-                              ),
+                              if (wishes[i].note.isNotEmpty) Text(wishes[i].note, style: small),
+                              if (wishes[i].target > 0) ...[
+                                Text(
+                                    wishLeft(wishes[i]) == 0
+                                        ? 'Terkumpul ${rupiah(wishes[i].target)}'
+                                        : '${rupiah(wishes[i].saved)} dari ${rupiah(wishes[i].target)} \u2022 kurang ${rupiah(wishLeft(wishes[i]))}',
+                                    style: small),
+                                const SizedBox(height: 8),
+                                Bar(wishFrac(wishes[i]), i.isEven ? pink : blue),
+                                if (!wishes[i].done)
+                                  Align(
+                                    alignment: Alignment.centerRight,
+                                    child: TextButton(onPressed: () => setor(wishes[i]), child: const Text('+ Setor')),
+                                  ),
+                              ],
                             ]),
                           ),
                         ),
                     ],
                   ),
                 );
+
+            // ---- utang / piutang ----
+            Future<void> editDebt(Debt d) async {
+              final baru = d.id == null;
+              final who = TextEditingController(text: d.who);
+              final tot = TextEditingController(text: d.total == 0 ? '' : d.total.toString());
+              final pd = TextEditingController(text: d.paid == 0 ? '' : d.paid.toString());
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text('${baru ? 'Tambah' : 'Edit'} ${d.owe ? 'utang kita' : 'piutang'}'),
+                  content: SingleChildScrollView(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      TextField(controller: who, decoration: InputDecoration(labelText: d.owe ? 'Utang ke siapa / apa' : 'Siapa yang berutang')),
+                      TextField(controller: tot, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Total (Rp)')),
+                      TextField(
+                          controller: pd,
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(labelText: d.owe ? 'Sudah dibayar (Rp)' : 'Sudah diterima (Rp)')),
+                    ]),
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              d.who = who.text.trim();
+              d.total = int.tryParse(tot.text.trim()) ?? 0;
+              d.paid = int.tryParse(pd.text.trim()) ?? 0;
+              if (d.who.isEmpty || d.total <= 0) return;
+              if (baru) {
+                await Db.addDebt(d);
+              } else {
+                await Db.updateDebt(d);
+              }
+              load();
+            }
+
+            Future<void> cicil(Debt d) async {
+              final n = await tanyaNominal(d.owe ? 'Bayar ke ${d.who}' : 'Diterima dari ${d.who}');
+              if (n <= 0) return;
+              d.paid += n;
+              await Db.updateDebt(d);
+              load();
+            }
+
+            List<Widget> debtSection(String judul, bool owe) {
+              final l = [for (final d in debts) if (d.owe == owe) d];
+              return [
+                const SizedBox(height: 12),
+                Row(children: [
+                  Text(judul, style: h1.copyWith(fontSize: 22)),
+                  const Spacer(),
+                  TextButton(onPressed: () => editDebt(Debt(who: '', total: 0, owe: owe)), child: const Text('Tambah')),
+                ]),
+                if (l.isEmpty) JCard(child: Text(owe ? 'Tidak ada utang tercatat.' : 'Tidak ada yang berutang padamu.')),
+                for (var i = 0; i < l.length; i++)
+                  Dismissible(
+                    key: ValueKey('d${l[i].id}'),
+                    background: Container(color: const Color(0xFFFFCDD2)),
+                    onDismissed: (_) {
+                      final id = l[i].id!;
+                      setState(() => debts.removeWhere((d) => d.id == id));
+                      Db.delDebt(id);
+                    },
+                    child: JCard(
+                      tilt: i.isEven ? 0.004 : -0.004,
+                      onTap: () => editDebt(l[i]),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Row(children: [
+                          Expanded(child: Text(l[i].who, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2)),
+                          Text('${(debtFrac(l[i]) * 100).floor()}%', style: numBold),
+                        ]),
+                        Text(
+                            debtLeft(l[i]) == 0
+                                ? 'Lunas ${rupiah(l[i].total)}'
+                                : '${owe ? 'dibayar' : 'diterima'} ${rupiah(l[i].paid)} dari ${rupiah(l[i].total)} \u2022 sisa ${rupiah(debtLeft(l[i]))}',
+                            style: small),
+                        const SizedBox(height: 8),
+                        Bar(debtFrac(l[i]), owe ? const Color(0xFFCDB4DB) : green),
+                        if (debtLeft(l[i]) > 0)
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(onPressed: () => cicil(l[i]), child: Text(owe ? '+ Bayar' : '+ Diterima')),
+                          ),
+                      ]),
+                    ),
+                  ),
+              ];
+            }
+
+            // ---- ganti nama + batas kantong ----
+            String nm(String c) => alias[c] ?? c;
+
+            Future<void> editKantong(String c) async {
+              final n = TextEditingController(text: nm(c));
+              final l = TextEditingController(text: budgets[c]?.toString() ?? '');
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Edit kantong'),
+                  content: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextField(controller: n, decoration: const InputDecoration(labelText: 'Nama kantong')),
+                    TextField(controller: l, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Batas bulanan (Rp)')),
+                  ]),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              await Db.setAlias(c, n.text.trim());
+              await Db.setBudget(c, int.tryParse(l.text.trim()) ?? 0);
+              load();
+            }
 
             Widget riwayat() => Paper(
                   child: ListView(
@@ -1405,6 +1631,17 @@ jobs:
               expect(wishFrac(w), 1.0);
               expect(wishLeft(w), 0);
               expect(wishFrac(Wish(name: 'x', target: 0)), 0.0);
+              expect(Wish(name: 'x', target: 0).done, false);
+            });
+
+            test('utang dan piutang: progres', () {
+              final d = Debt(who: 'x', total: 400000, paid: 100000, owe: true);
+              expect(debtFrac(d), 0.25);
+              expect(debtLeft(d), 300000);
+              d.paid = 500000;
+              expect(debtFrac(d), 1.0);
+              expect(debtLeft(d), 0);
+              expect(debtFrac(Debt(who: 'y', total: 0, owe: false)), 0.0);
             });
 
             test('format rupiah dan tanggal', () {
@@ -1862,6 +2099,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.6-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.6 build ${{ github.run_number }}" \
-            --notes "BankRuq: tab Impian (wishlist + target tabungan)"
+          gh release create "v0.7-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.7 build ${{ github.run_number }}" \
+            --notes "BankRuq: impian dicentang, utang/piutang, ganti nama kantong"
