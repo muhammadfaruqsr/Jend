@@ -23,11 +23,72 @@ jobs:
           flutter create --org id.jend --project-name jend_finance --platforms=android app
           rm -f app/test/widget_test.dart
           mkdir -p app/lib app/test app/assets/fonts
-          cat > app/pubspec.yaml <<'JEND_EOF_0'
+          cat > app/lib/gaya.dart <<'JEND_EOF_0'
+          import 'parse.dart';
+
+          // Suara aplikasi: teman keuangan yang santai. Semua pilihan kalimat deterministik per hari
+          // (seed), supaya stabil dalam sehari dan bisa dites.
+          // shortcut: kalimat dikunci di kode, tanpa pengaturan matikan/ganti; pindah ke pengaturan jika terasa berisik.
+          String pilih(List<String> l, int seed) => l[seed % l.length];
+
+          int seedHari(DateTime d) => d.year * 400 + d.month * 31 + d.day;
+
+          String sapaan(DateTime now) {
+            final s = seedHari(now);
+            final h = now.hour;
+            if (h < 4) return pilih(['Masih melek, Jend? Dompet juga butuh tidur.', 'Begadang lagi? Rekap besok aja, Jend.'], s);
+            if (h < 11) return pilih(['Pagi, Jenderal! Sarapan dulu, tapi jangan sampai kantong ikut kurus.', 'Pagi, Jend. Hari baru, saldo baru, semangat baru.'], s);
+            if (h < 15) return pilih(['Siang, Jend. Awas khilaf checkout.', 'Jam makan siang. Makan boleh, boros jangan.'], s);
+            if (h < 18) return pilih(['Sore, Jend. Dompet masih aman?', 'Sore. Udah jajan berapa kali hari ini, hayo?'], s);
+            return pilih(['Malam, Jend. Waktunya rekap hari ini.', 'Malam. Catat dulu semua, biar tidur tenang.'], s);
+          }
+
+          String komentarBulan(int masuk, int keluar, int seed) {
+            if (masuk == 0 && keluar == 0) return 'Bulan ini masih bersih. Scan screenshot dulu yuk, Jend.';
+            final sel = masuk - keluar;
+            if (sel >= 0) {
+              return pilih(['Surplus ${rupiah(sel)}. Dompetmu lagi senyum.', 'Selisih hijau ${rupiah(sel)}. Mantap, Jend!'], seed);
+            }
+            return pilih(['Minus ${rupiah(-sel)}. Tenang, kita atur pelan-pelan bareng.', 'Defisit ${rupiah(-sel)}. Rem dikit ya, Jend.'], seed);
+          }
+
+          // frac = sisa kantong (1 = penuh, <0 = jebol).
+          String komentarKantong(double frac) {
+            if (frac < 0) return 'Jebol! Kantongnya nangis.';
+            if (frac < 0.2) return 'Tinggal tipis. Tahan jajan dulu, Jend.';
+            if (frac < 0.5) return 'Separuh lebih udah jalan. Tetap waspada.';
+            return 'Masih lega. Aman terkendali.';
+          }
+
+          String komentarImpian(Wish w) {
+            if (w.done) return 'Tercapai! Traktir diri sendiri (yang murah aja ya).';
+            if (w.target <= 0) return 'Pelan-pelan, Jend. Semoga kesampaian.';
+            final f = wishFrac(w);
+            if (f >= 0.75) return 'Dikit lagi! Jangan kendor.';
+            if (f >= 0.25) return 'Jalan terus. Pelan tapi pasti.';
+            return 'Awal yang bagus. Mulai nyicil yuk.';
+          }
+
+          String komentarUtang(Debt d) {
+            final f = debtFrac(d);
+            if (f >= 1) return d.owe ? 'Lunas! Napas lega, dompet makin ringan.' : 'Udah balik semua. Temanmu amanah!';
+            if (d.owe) return f >= 0.5 ? 'Separuh lebih kelar. Tinggal konsisten.' : 'Cicil terus, Jend. Tidur jadi nyenyak.';
+            return f >= 0.5 ? 'Udah setengah jalan balik ke kamu.' : 'Tagih dengan sopan ya, Jend.';
+          }
+
+          String kataSimpan(int n) => '$n transaksi masuk buku. Rapi jali!';
+
+          String kataSetor(String nama) => 'Mantap! Setoran ke $nama masuk.';
+
+          String kataBayar(bool owe) => owe ? 'Dicicil! Satu langkah lebih ringan.' : 'Dicatat. Semoga cepat balik semua.';
+
+          String kataTercapai(bool done) => done ? 'Yeay, tercapai! Dicoret, tapi tetap dikenang.' : 'Oke, dibuka lagi. Semangat!';
+          JEND_EOF_0
+          cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.7 jurnal tulisan tangan
+          description: BankRuq v0.8 jurnal tulisan tangan
           publish_to: none
-          version: 0.7.0+7
+          version: 0.8.0+8
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -41,15 +102,15 @@ jobs:
               sdk: flutter
           flutter:
             uses-material-design: true
-          JEND_EOF_0
-          cat > app/lib/mask.dart <<'JEND_EOF_1'
+          JEND_EOF_1
+          cat > app/lib/mask.dart <<'JEND_EOF_2'
           // shortcut: hanya menyamarkan angka >= 9 digit (rekening/HP/meter); nominal tanpa titik di bawah 100 juta aman.
           String maskDigits(String s) => s.replaceAllMapped(RegExp(r'\d{9,}'), (m) {
                 final d = m[0]!;
                 return d.substring(0, 2) + '*' * (d.length - 4) + d.substring(d.length - 2);
               });
-          JEND_EOF_1
-          cat > app/lib/parse.dart <<'JEND_EOF_2'
+          JEND_EOF_2
+          cat > app/lib/parse.dart <<'JEND_EOF_3'
           // Parser murni (tanpa Flutter) supaya bisa dites. Mengerti dua layout:
           // SeaBank: judul di baris atas, jenis + nominal sebaris, tanggal+jam di baris bawah.
           // wondr: tanggal sebagai header grup, judul + nominal sebaris, keterangan di baris bawah.
@@ -316,8 +377,8 @@ jobs:
           String namaBulan(DateTime d) => '${_bulan[d.month - 1]} ${d.year}';
 
           String fmtLong(DateTime d) => '${_hari[d.weekday - 1]}, ${d.day} ${_bulan[d.month - 1]} ${d.year}';
-          JEND_EOF_2
-          cat > app/lib/db.dart <<'JEND_EOF_3'
+          JEND_EOF_3
+          cat > app/lib/db.dart <<'JEND_EOF_4'
           import 'package:sqflite/sqflite.dart';
           import 'parse.dart';
 
@@ -490,8 +551,8 @@ jobs:
               return out;
             }
           }
-          JEND_EOF_3
-          cat > app/lib/ui.dart <<'JEND_EOF_4'
+          JEND_EOF_4
+          cat > app/lib/ui.dart <<'JEND_EOF_5'
           import 'package:flutter/material.dart';
 
           const ink = Color(0xFF252525);
@@ -677,13 +738,14 @@ jobs:
                   child: CustomPaint(painter: _BarPainter(frac, color)),
                 );
           }
-          JEND_EOF_4
-          cat > app/lib/main.dart <<'JEND_EOF_5'
+          JEND_EOF_5
+          cat > app/lib/main.dart <<'JEND_EOF_6'
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
           import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
           import 'package:image_picker/image_picker.dart';
           import 'db.dart';
+          import 'gaya.dart';
           import 'mask.dart';
           import 'parse.dart';
           import 'ui.dart';
@@ -803,6 +865,8 @@ jobs:
               }
             }
 
+            void say(String m) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+
             Future<void> pick() async {
               final files = await ImagePicker().pickMultiImage();
               if (files.isEmpty) return;
@@ -828,9 +892,12 @@ jobs:
                 await rec.close();
                 final fresh = await Db.fresh(imgs);
                 if (!mounted) return;
-                final saved = await Navigator.push<bool>(
+                final saved = await Navigator.push<int>(
                     context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), files.length)));
-                if (saved == true) load();
+                if (saved != null) {
+                  load();
+                  say(kataSimpan(saved));
+                }
               } finally {
                 if (mounted) setState(() => busy = false);
               }
@@ -912,6 +979,7 @@ jobs:
                     ]),
                     const SizedBox(height: 4),
                     Text('Halo, Jenderal Faruq \u2022 ${fmtLong(now)}', style: small),
+                    Text(sapaan(now), style: small.copyWith(color: ink)),
                     const SizedBox(height: 8),
                     JCard(
                       tilt: 0.004,
@@ -921,6 +989,7 @@ jobs:
                         baris('Keluar', rupiah(keluar), merah),
                         const Divider(color: ink),
                         baris('Selisih', rp(masuk - keluar), masuk - keluar >= 0 ? hijau : merah),
+                        Text(komentarBulan(masuk, keluar, seedHari(now)), style: small),
                       ]),
                     ),
                     JCard(
@@ -949,7 +1018,7 @@ jobs:
                       tilt: 0.004,
                       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                         const Text('Terakhir', style: h2),
-                        if (txs.isEmpty) const Text('Belum ada transaksi. Ketuk tombol kuning untuk membaca screenshot.', style: small),
+                        if (txs.isEmpty) const Text('Belum ada transaksi. Tekan tombol kuning, kita mulai ngurusin duit bareng.', style: small),
                         for (final t in txs.take(5))
                           Padding(
                             padding: const EdgeInsets.only(top: 8),
@@ -985,6 +1054,7 @@ jobs:
                         Text(sisa < 0 ? 'Lewat ${rupiah(-sisa)}' : rupiah(sisa), style: numBold.copyWith(color: sisa < 0 ? merah : ink)),
                       ]),
                       Text('sisa dari ${rupiah(lim)} \u2022 terpakai ${rupiah(sp)}', style: small),
+                      Text(komentarKantong(fracOf(c, month)), style: small.copyWith(color: ink)),
                       const SizedBox(height: 8),
                       Bar(fracOf(c, month), catColor(c)),
                     ]),
@@ -1091,6 +1161,7 @@ jobs:
               w.saved += n;
               await Db.updateWish(w);
               load();
+              say(kataSetor(w.name));
             }
 
             Widget impian() => Paper(
@@ -1126,6 +1197,7 @@ jobs:
                                     wishes[i].done = v ?? false;
                                     await Db.updateWish(wishes[i]);
                                     load();
+                                    say(kataTercapai(wishes[i].done));
                                   },
                                 ),
                                 Expanded(
@@ -1140,6 +1212,7 @@ jobs:
                                 if (wishes[i].target > 0) Text('${(wishFrac(wishes[i]) * 100).floor()}%', style: numBold),
                               ]),
                               if (wishes[i].note.isNotEmpty) Text(wishes[i].note, style: small),
+                              Text(komentarImpian(wishes[i]), style: small.copyWith(color: ink)),
                               if (wishes[i].target > 0) ...[
                                 Text(
                                     wishLeft(wishes[i]) == 0
@@ -1206,6 +1279,7 @@ jobs:
               d.paid += n;
               await Db.updateDebt(d);
               load();
+              say(kataBayar(d.owe));
             }
 
             List<Widget> debtSection(String judul, bool owe) {
@@ -1240,6 +1314,7 @@ jobs:
                                 ? 'Lunas ${rupiah(l[i].total)}'
                                 : '${owe ? 'dibayar' : 'diterima'} ${rupiah(l[i].paid)} dari ${rupiah(l[i].total)} \u2022 sisa ${rupiah(debtLeft(l[i]))}',
                             style: small),
+                        Text(komentarUtang(l[i]), style: small.copyWith(color: ink)),
                         const SizedBox(height: 8),
                         Bar(debtFrac(l[i]), owe ? const Color(0xFFCDB4DB) : green),
                         if (debtLeft(l[i]) > 0)
@@ -1289,7 +1364,7 @@ jobs:
                         TextButton.icon(onPressed: catat, icon: const Icon(Icons.add), label: const Text('Catat')),
                       ]),
                       const Text('Ketuk untuk edit \u2022 geser untuk hapus', style: small),
-                      if (txs.isEmpty) const JCard(child: Text('Belum ada transaksi.')),
+                      if (txs.isEmpty) const JCard(child: Text('Sepi banget. Scan screenshot dulu, Jend, biar buku ini ada isinya.')),
                       for (var i = 0; i < txs.length; i++)
                         Dismissible(
                           key: ValueKey(txs[i].id),
@@ -1381,11 +1456,13 @@ jobs:
 
           class _ReviewState extends State<Review> {
             Future<void> save() async {
+              var n = 0;
               for (final t in widget.txs.where((t) => t.pick)) {
                 await Db.add(t);
                 if (t.catEdited) await Db.setRule(t);
+                n++;
               }
-              if (mounted) Navigator.pop(context, true);
+              if (mounted) Navigator.pop(context, n);
             }
 
             Future<void> copyRaw() async {
@@ -1442,8 +1519,8 @@ jobs:
               );
             }
           }
-          JEND_EOF_5
-          cat > app/test/mask_test.dart <<'JEND_EOF_6'
+          JEND_EOF_6
+          cat > app/test/mask_test.dart <<'JEND_EOF_7'
           import 'package:flutter_test/flutter_test.dart';
           import 'package:jend_finance/mask.dart';
 
@@ -1453,9 +1530,10 @@ jobs:
               expect(maskDigits('no 123 Rp1500000'), 'no 123 Rp1500000');
             });
           }
-          JEND_EOF_6
-          cat > app/test/parse_test.dart <<'JEND_EOF_7'
+          JEND_EOF_7
+          cat > app/test/parse_test.dart <<'JEND_EOF_8'
           import 'package:flutter_test/flutter_test.dart';
+          import 'package:jend_finance/gaya.dart';
           import 'package:jend_finance/parse.dart';
 
           const sea = [
@@ -1644,13 +1722,29 @@ jobs:
               expect(debtFrac(Debt(who: 'y', total: 0, owe: false)), 0.0);
             });
 
+            test('suara: tiap cabang menghasilkan kalimat dan stabil per hari', () {
+              for (final h in [2, 8, 12, 16, 21]) {
+                expect(sapaan(DateTime(2026, 12, 20, h)).isNotEmpty, true);
+              }
+              expect(sapaan(DateTime(2026, 12, 20, 8)), sapaan(DateTime(2026, 12, 20, 9)));
+              expect(komentarBulan(0, 0, 1).contains('bersih'), true);
+              expect(komentarBulan(500000, 200000, 0).contains('300.000'), true);
+              expect(komentarBulan(100000, 250000, 0).contains('150.000'), true);
+              expect(komentarKantong(-0.1), 'Jebol! Kantongnya nangis.');
+              expect(komentarKantong(0.9).contains('lega'), true);
+              expect(komentarImpian(Wish(name: 'x', target: 0, done: true)).contains('Tercapai'), true);
+              expect(komentarImpian(Wish(name: 'x', target: 100, saved: 80)).contains('Dikit'), true);
+              expect(komentarUtang(Debt(who: 'x', total: 10, paid: 10, owe: true)).contains('Lunas'), true);
+              expect(komentarUtang(Debt(who: 'x', total: 10, paid: 1, owe: false)).contains('Tagih'), true);
+            });
+
             test('format rupiah dan tanggal', () {
               expect(rupiah(-1500000), 'Rp1.500.000');
               expect(namaBulan(DateTime(2026, 12, 20)), 'Desember 2026');
               expect(fmtLong(DateTime(2026, 12, 20)), 'Minggu, 20 Desember 2026');
             });
           }
-          JEND_EOF_7
+          JEND_EOF_8
           # Font tulisan tangan (Kalam, lisensi OFL). Gagal unduh: pakai font bawaan.
           U=https://raw.githubusercontent.com/google/fonts/main/ofl/kalam
           if curl -fsSL --retry 3 -m 60 -o app/assets/fonts/Kalam-Regular.ttf $U/Kalam-Regular.ttf && curl -fsSL --retry 3 -m 60 -o app/assets/fonts/Kalam-Bold.ttf $U/Kalam-Bold.ttf; then
@@ -2099,6 +2193,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.7-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.7 build ${{ github.run_number }}" \
-            --notes "BankRuq: impian dicentang, utang/piutang, ganti nama kantong"
+          gh release create "v0.8-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.8 build ${{ github.run_number }}" \
+            --notes "BankRuq: suara teman keuangan (caption gaul)"
