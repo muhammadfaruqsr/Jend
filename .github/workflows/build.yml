@@ -85,12 +85,23 @@ jobs:
           String kataTercapai(bool done) => done ? 'Yeay, tercapai! Dicoret, tapi tetap dikenang.' : 'Oke, dibuka lagi. Semangat!';
 
           String kataTarik(String nama) => 'Ditarik dari $nama. Semoga memang kepepet, Jend.';
+
+          String kataTagihan(int d, bool paid) {
+            if (paid) return 'Lunas bulan ini. Berikutnya $d hari lagi.';
+            if (d < 0) return 'Telat ${-d} hari! Bayar sekarang, Jend.';
+            if (d == 0) return 'Jatuh tempo hari ini! Jangan lupa.';
+            if (d == 1) return 'Besok jatuh tempo.';
+            if (d <= 7) return '$d hari lagi. Siapkan duitnya.';
+            return '$d hari lagi. Aman.';
+          }
+
+          String kataBayarTagihan(String nama) => '$nama lunas bulan ini. Napas lega, Jend!';
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.10 jurnal tulisan tangan
+          description: BankRuq v0.11 jurnal tulisan tangan
           publish_to: none
-          version: 0.10.0+10
+          version: 0.11.0+11
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -381,6 +392,29 @@ jobs:
                 _ => l,
               };
 
+          // Tagihan rutin bulanan. paidYm = bulan terakhir yang sudah dibayar ('2026-12').
+          class Bill {
+            int? id;
+            String name;
+            int amount;
+            int day; // 1-31; bulan pendek memakai hari terakhir
+            String paidYm;
+            Bill({this.id, required this.name, required this.amount, required this.day, this.paidYm = ''});
+          }
+
+          String ym(DateTime d) => '${d.year}-${d.month.toString().padLeft(2, '0')}';
+
+          DateTime billDue(Bill b, int y, int m) {
+            final last = DateTime(y, m + 1, 0).day;
+            return DateTime(y, m, b.day > last ? last : b.day);
+          }
+
+          // Hari menuju jatuh tempo: negatif = telat. Sudah dibayar bulan ini = hitung ke bulan depan.
+          int billDays(Bill b, DateTime now) {
+            final due = billDue(b, now.year, b.paidYm == ym(now) ? now.month + 1 : now.month);
+            return DateTime.utc(due.year, due.month, due.day).difference(DateTime.utc(now.year, now.month, now.day)).inDays;
+          }
+
           class Pot {
             int? id;
             String name;
@@ -431,7 +465,7 @@ jobs:
 
             static Future<Database> get d async => _d ??= await openDatabase(
                   '${await getDatabasesPath()}/jend.db',
-                  version: 5,
+                  version: 6,
                   onCreate: (db, v) async {
                     await db.execute(
                         'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER, cat TEXT)');
@@ -439,6 +473,7 @@ jobs:
                     await _wish(db);
                     await _v4(db);
                     await _v5(db);
+                    await _v6(db);
                   },
                   onUpgrade: (db, o, n) async {
                     if (o < 2) {
@@ -453,6 +488,7 @@ jobs:
                     }
                     if (o < 4) await _v4(db);
                     if (o < 5) await _v5(db);
+                    if (o < 6) await _v6(db);
                   },
                 );
 
@@ -464,6 +500,27 @@ jobs:
             static Future<void> _wish(Database db) async =>
                 db.execute(
                     'CREATE TABLE wish(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, target INTEGER, saved INTEGER, done INTEGER DEFAULT 0, note TEXT)');
+
+            static Future<void> _v6(Database db) async =>
+                db.execute('CREATE TABLE bill(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, amount INTEGER, day INTEGER, paid_ym TEXT)');
+
+            static Future<List<Bill>> bills() async => [
+                  for (final r in await (await d).query('bill', orderBy: 'day, id'))
+                    Bill(
+                        id: r['id'] as int,
+                        name: r['name'] as String? ?? '',
+                        amount: r['amount'] as int? ?? 0,
+                        day: r['day'] as int? ?? 1,
+                        paidYm: r['paid_ym'] as String? ?? '')
+                ];
+
+            static Map<String, Object?> _bm(Bill b) => {'name': b.name, 'amount': b.amount, 'day': b.day, 'paid_ym': b.paidYm};
+
+            static Future<void> addBill(Bill b) async => (await d).insert('bill', _bm(b));
+
+            static Future<void> updateBill(Bill b) async => (await d).update('bill', _bm(b), where: 'id=?', whereArgs: [b.id]);
+
+            static Future<void> delBill(int id) async => (await d).delete('bill', where: 'id=?', whereArgs: [id]);
 
             static Future<void> _v5(Database db) async {
               await db.execute('CREATE TABLE pot(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, darurat INTEGER, saved INTEGER, target INTEGER)');
@@ -940,6 +997,7 @@ jobs:
             Map<String, int> budgets = {};
             List<Wish> wishes = [];
             List<Pot> pots = [];
+            List<Bill> bills = [];
             String per = 'semua';
             String jenis = 'semua';
             DateTime ref = DateTime(DateTime.now().year, DateTime.now().month);
@@ -968,6 +1026,7 @@ jobs:
               final dl = await Db.debts();
               final al = await Db.aliases();
               final po = await Db.pots();
+              final bi = await Db.bills();
               customCats
                 ..clear()
                 ..addAll(await Db.customs());
@@ -979,6 +1038,7 @@ jobs:
                   debts = dl;
                   alias = al;
                   pots = po;
+                  bills = bi;
                 });
               }
             }
@@ -1092,6 +1152,92 @@ jobs:
                   ]),
                 );
 
+            Future<void> editBill(Bill b) async {
+              final baru = b.id == null;
+              final nm = TextEditingController(text: b.name);
+              final am = TextEditingController(text: b.amount == 0 ? '' : b.amount.toString());
+              final dy = TextEditingController(text: b.day == 0 ? '' : b.day.toString());
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(baru ? 'Tagihan rutin baru' : 'Edit tagihan'),
+                  content: SingleChildScrollView(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      TextField(controller: nm, decoration: const InputDecoration(labelText: 'Nama tagihan (mis. Listrik)')),
+                      TextField(controller: am, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Nominal (Rp)')),
+                      TextField(controller: dy, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Jatuh tempo tiap tanggal (1-31)')),
+                    ]),
+                  ),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Simpan')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              final day = int.tryParse(dy.text.trim()) ?? 0;
+              if (nm.text.trim().isEmpty || day < 1 || day > 31) {
+                say('Isi nama dan tanggal 1-31 dulu ya, Jend.');
+                return;
+              }
+              b.name = nm.text.trim();
+              b.amount = int.tryParse(am.text.trim()) ?? 0;
+              b.day = day;
+              if (baru) {
+                await Db.addBill(b);
+              } else {
+                await Db.updateBill(b);
+              }
+              load();
+            }
+
+            Future<void> bayarBill(Bill b) async {
+              b.paidYm = ym(DateTime.now());
+              await Db.updateBill(b);
+              load();
+              say(kataBayarTagihan(b.name));
+            }
+
+            List<Widget> billSection() {
+              final now = DateTime.now();
+              return [
+                const SizedBox(height: 12),
+                Row(children: [
+                  Expanded(child: Text('Tagihan rutin', style: h1.copyWith(fontSize: 22))),
+                  TextButton(onPressed: () => editBill(Bill(name: '', amount: 0, day: 0)), child: const Text('Tambah')),
+                ]),
+                if (bills.isEmpty) const JCard(child: Text('Belum ada tagihan rutin. Catat biar nggak telat bayar, Jend.')),
+                for (var i = 0; i < bills.length; i++)
+                  Dismissible(
+                    key: ValueKey('b${bills[i].id}'),
+                    background: Container(color: const Color(0xFFFFCDD2)),
+                    onDismissed: (_) {
+                      final id = bills[i].id!;
+                      setState(() => bills.removeAt(i));
+                      Db.delBill(id);
+                    },
+                    child: JCard(
+                      tilt: i.isEven ? 0.004 : -0.004,
+                      onTap: () => editBill(bills[i]),
+                      child: Row(children: [
+                        Expanded(
+                          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                            Text(bills[i].name, maxLines: 1, overflow: TextOverflow.ellipsis, style: h2),
+                            Text('tiap tgl ${bills[i].day} \u2022 ${rupiah(bills[i].amount)}', style: small),
+                            Text(kataTagihan(billDays(bills[i], now), bills[i].paidYm == ym(now)),
+                                style: small.copyWith(color: billDays(bills[i], now) < 0 && bills[i].paidYm != ym(now) ? merah : ink)),
+                          ]),
+                        ),
+                        if (bills[i].paidYm != ym(now))
+                          TextButton(onPressed: () => bayarBill(bills[i]), child: const Text('Sudah bayar'))
+                        else
+                          const Icon(Icons.check_circle, color: hijau),
+                      ]),
+                    ),
+                  ),
+              ];
+            }
+
             Widget ringkasDebt(bool owe) {
               final l = [for (final d in debts) if (d.owe == owe) d];
               if (l.isEmpty) return const SizedBox.shrink();
@@ -1117,6 +1263,8 @@ jobs:
               final masuk = inMonth.where(isIncome).fold<int>(0, (a, t) => a + t.amount);
               final keluar = inMonth.where(isExpense).fold<int>(0, (a, t) => a - t.amount);
               final cats = [for (final c in kantongCats) if (budgets.containsKey(c)) c];
+              final jatuhTempo = [for (final b in bills) if (billDays(b, now) <= 7) b]
+                ..sort((x, y) => billDays(x, now).compareTo(billDays(y, now)));
               return Paper(
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(48, 16, 16, 100),
@@ -1186,6 +1334,27 @@ jobs:
                                       Text(rupiah(p.saved), style: small),
                                   ]),
                                 ),
+                              ]),
+                            ),
+                        ]),
+                      ),
+                    if (jatuhTempo.isNotEmpty)
+                      JCard(
+                        tilt: 0.004,
+                        onTap: () => setState(() => tab = 1),
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                          const Text('Tagihan', style: h2),
+                          for (final b in jatuhTempo.take(3))
+                            Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Row(children: [
+                                Expanded(
+                                  child: Text('${b.name} \u2022 ${kataTagihan(billDays(b, now), false)}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: small.copyWith(color: billDays(b, now) < 0 ? merah : ink)),
+                                ),
+                                Text(rupiah(b.amount), style: numBold.copyWith(fontSize: 14)),
                               ]),
                             ),
                         ]),
@@ -1268,6 +1437,7 @@ jobs:
                     ...potSection(),
                     ...debtSection('Utang kita', true),
                     ...debtSection('Piutang (uang kita yang diutangin)', false),
+                    ...billSection(),
                   ],
                 ),
               );
@@ -2156,6 +2326,24 @@ jobs:
               expect(byJenis(l, 'semua').length, 5);
             });
 
+            test('tagihan rutin: hari menuju jatuh tempo', () {
+              final b = Bill(name: 'Listrik', amount: 100000, day: 25);
+              expect(billDays(b, DateTime(2026, 12, 20)), 5);
+              expect(billDays(b, DateTime(2026, 12, 27)), -2);
+              b.paidYm = '2026-12';
+              expect(billDays(b, DateTime(2026, 12, 20)), 36);
+              final c = Bill(name: 'x', amount: 1, day: 31);
+              expect(billDue(c, 2027, 2), DateTime(2027, 2, 28));
+              c.paidYm = '2026-12';
+              expect(billDays(c, DateTime(2026, 12, 31)), 31);
+              expect(ym(DateTime(2026, 3, 5)), '2026-03');
+              expect(kataTagihan(-2, false).contains('Telat 2'), true);
+              expect(kataTagihan(0, false).contains('hari ini'), true);
+              expect(kataTagihan(1, false).contains('Besok'), true);
+              expect(kataTagihan(5, false).contains('Siapkan'), true);
+              expect(kataTagihan(20, true).contains('Lunas'), true);
+            });
+
             test('format rupiah dan tanggal', () {
               expect(rupiah(-1500000), 'Rp1.500.000');
               expect(namaBulan(DateTime(2026, 12, 20)), 'Desember 2026');
@@ -2684,6 +2872,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.10-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.10 build ${{ github.run_number }}" \
-            --notes "BankRuq: filter riwayat, utang/piutang di dashboard"
+          gh release create "v0.11-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.11 build ${{ github.run_number }}" \
+            --notes "BankRuq: tagihan rutin + pengingat di dashboard"
