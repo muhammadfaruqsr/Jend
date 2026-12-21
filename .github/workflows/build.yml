@@ -99,9 +99,9 @@ jobs:
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.11 jurnal tulisan tangan
+          description: BankRuq v0.12 jurnal tulisan tangan
           publish_to: none
-          version: 0.11.0+11
+          version: 0.12.0+12
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -392,6 +392,47 @@ jobs:
                 _ => l,
               };
 
+          // ---- laporan & ekspor ----
+          Map<String, int> spendByCat(List<Tx> l, DateTime m) {
+            final r = <String, int>{};
+            for (final t in l) {
+              if (isExpense(t) && sameMonth(t.date, m)) r[t.cat] = (r[t.cat] ?? 0) - t.amount;
+            }
+            return r;
+          }
+
+          int sumIn(List<Tx> l, DateTime m, bool masuk) {
+            var s = 0;
+            for (final t in l) {
+              if (!sameMonth(t.date, m)) continue;
+              if (masuk && isIncome(t)) s += t.amount;
+              if (!masuk && isExpense(t)) s -= t.amount;
+            }
+            return s;
+          }
+
+          String bulanSingkat(DateTime d) => _bulan[d.month - 1].substring(0, 3);
+
+          String _csv(String s) => s.contains(RegExp(r'[",\n]')) ? '"${s.replaceAll('"', '""')}"' : s;
+
+          String toCsv(List<Tx> l) {
+            String p(int x) => x.toString().padLeft(2, '0');
+            final b = StringBuffer('tanggal,jam,judul,keterangan,nominal,kategori,aplikasi\n');
+            for (final t in l) {
+              final d = t.date;
+              b.writeln([
+                '${d.year}-${p(d.month)}-${p(d.day)}',
+                t.hasTime ? '${p(d.hour)}:${p(d.minute)}' : '',
+                _csv(t.title),
+                _csv(t.detail),
+                '${t.amount}',
+                _csv(t.cat),
+                _csv(t.app),
+              ].join(','));
+            }
+            return b.toString();
+          }
+
           // Tagihan rutin bulanan. paidYm = bulan terakhir yang sudah dibayar ('2026-12').
           class Bill {
             int? id;
@@ -457,6 +498,8 @@ jobs:
           String fmtLong(DateTime d) => '${_hari[d.weekday - 1]}, ${d.day} ${_bulan[d.month - 1]} ${d.year}';
           JEND_EOF_3
           cat > app/lib/db.dart <<'JEND_EOF_4'
+          import 'dart:convert';
+
           import 'package:sqflite/sqflite.dart';
           import 'parse.dart';
 
@@ -500,6 +543,31 @@ jobs:
             static Future<void> _wish(Database db) async =>
                 db.execute(
                     'CREATE TABLE wish(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, target INTEGER, saved INTEGER, done INTEGER DEFAULT 0, note TEXT)');
+
+            static const _tables = ['tx', 'budget', 'rule', 'wish', 'debt', 'alias', 'custom', 'pot', 'bill'];
+
+            // Cadangan = semua tabel sebagai satu JSON. shortcut: lewat clipboard, bukan berkas; pindah ke berkas jika data sudah besar.
+            static Future<String> exportJson() async {
+              final db = await d;
+              return jsonEncode({'v': 1, for (final t in _tables) t: await db.query(t)});
+            }
+
+            // Menimpa semua data. Satu transaksi: kalau JSON rusak, data lama utuh.
+            static Future<void> importJson(String s) async {
+              final j = jsonDecode(s) as Map<String, dynamic>;
+              if (j['v'] != 1) throw const FormatException('versi cadangan tidak dikenal');
+              final db = await d;
+              await db.transaction((x) async {
+                for (final t in _tables) {
+                  final rows = j[t];
+                  if (rows is! List) continue;
+                  await x.delete(t);
+                  for (final r in rows) {
+                    await x.insert(t, Map<String, Object?>.from(r as Map));
+                  }
+                }
+              });
+            }
 
             static Future<void> _v6(Database db) async =>
                 db.execute('CREATE TABLE bill(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, amount INTEGER, day INTEGER, paid_ym TEXT)');
@@ -1238,6 +1306,8 @@ jobs:
               ];
             }
 
+            void bukaLaporan() => Navigator.push(context, MaterialPageRoute(builder: (_) => LaporanPage(txs, nm, load)));
+
             Widget ringkasDebt(bool owe) {
               final l = [for (final d in debts) if (d.owe == owe) d];
               if (l.isEmpty) return const SizedBox.shrink();
@@ -1273,6 +1343,8 @@ jobs:
                       const LogoMark(size: 44),
                       const SizedBox(width: 10),
                       const Text('BankRuq', style: h1),
+                      const Spacer(),
+                      IconButton(onPressed: bukaLaporan, tooltip: 'Laporan', icon: const Icon(Icons.bar_chart)),
                     ]),
                     const SizedBox(height: 4),
                     Text(sapaan(now), style: small.copyWith(color: ink)),
@@ -2076,6 +2148,141 @@ jobs:
               );
             }
           }
+
+          class LaporanPage extends StatefulWidget {
+            final List<Tx> txs;
+            final String Function(String) nm;
+            final VoidCallback onChanged;
+            const LaporanPage(this.txs, this.nm, this.onChanged, {super.key});
+            @override
+            State<LaporanPage> createState() => _LaporanState();
+          }
+
+          class _LaporanState extends State<LaporanPage> {
+            DateTime m = DateTime(DateTime.now().year, DateTime.now().month);
+
+            void say(String s) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
+
+            Future<void> salin(Future<String> Function() isi, String pesan) async {
+              await Clipboard.setData(ClipboardData(text: await isi()));
+              if (mounted) say(pesan);
+            }
+
+            Future<void> pulihkan() async {
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Pulihkan cadangan?'),
+                  content: const Text('Cadangan yang sedang tersalin di clipboard akan MENIMPA semua data sekarang. Lanjut?'),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Batal')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Timpa')),
+                  ],
+                ),
+              );
+              if (ok != true) return;
+              final clip = await Clipboard.getData('text/plain');
+              try {
+                await Db.importJson(clip?.text ?? '');
+                widget.onChanged();
+                if (mounted) Navigator.pop(context);
+              } catch (_) {
+                if (mounted) say('Cadangan tidak valid. Data kamu tidak berubah.');
+              }
+            }
+
+            Widget baris(String l, String v, Color c) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(children: [Text(l, style: small), const Spacer(), Text(v, style: numBold.copyWith(color: c))]),
+                );
+
+            @override
+            Widget build(BuildContext context) {
+              final cat = spendByCat(widget.txs, m);
+              final es = cat.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+              final total = es.fold<int>(0, (a, e) => a + e.value);
+              final masuk = sumIn(widget.txs, m, true);
+              final keluar = sumIn(widget.txs, m, false);
+              final bulan = [for (var i = 5; i >= 0; i--) DateTime(m.year, m.month - i)];
+              var mx = 1;
+              for (final d in bulan) {
+                for (final v in [sumIn(widget.txs, d, true), sumIn(widget.txs, d, false)]) {
+                  if (v > mx) mx = v;
+                }
+              }
+              return Scaffold(
+                backgroundColor: paper,
+                appBar: AppBar(backgroundColor: paper, title: const Text('Laporan', style: h1)),
+                body: Paper(
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(48, 8, 16, 40),
+                    children: [
+                      Row(children: [
+                        IconButton(onPressed: () => setState(() => m = DateTime(m.year, m.month - 1)), icon: const Icon(Icons.chevron_left)),
+                        Text(namaBulan(m), style: h2),
+                        IconButton(onPressed: () => setState(() => m = DateTime(m.year, m.month + 1)), icon: const Icon(Icons.chevron_right)),
+                      ]),
+                      JCard(
+                        child: Column(children: [
+                          baris('Masuk', rupiah(masuk), hijau),
+                          baris('Keluar', rupiah(keluar), merah),
+                          const Divider(color: ink),
+                          baris('Selisih', rp(masuk - keluar), masuk - keluar >= 0 ? hijau : merah),
+                        ]),
+                      ),
+                      const Text('Pengeluaran per kategori', style: h2),
+                      if (es.isEmpty) const JCard(child: Text('Belum ada pengeluaran di bulan ini.')),
+                      for (final e in es)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Row(children: [
+                            CatDot(cat: e.key, size: 28),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(children: [
+                                Row(children: [
+                                  Text(widget.nm(e.key)),
+                                  const Spacer(),
+                                  Text('${rupiah(e.value)} \u2022 ${(e.value * 100 / total).round()}%', style: small),
+                                ]),
+                                Bar(e.value / es.first.value, catColor(e.key)),
+                              ]),
+                            ),
+                          ]),
+                        ),
+                      const SizedBox(height: 16),
+                      const Text('6 bulan terakhir', style: h2),
+                      const Text('hijau = masuk, merah muda = keluar', style: small),
+                      for (final d in bulan)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Row(children: [
+                            SizedBox(width: 36, child: Text(bulanSingkat(d), style: small)),
+                            Expanded(
+                              child: Column(children: [
+                                Bar(sumIn(widget.txs, d, true) / mx, green),
+                                const SizedBox(height: 2),
+                                Bar(sumIn(widget.txs, d, false) / mx, pink),
+                              ]),
+                            ),
+                          ]),
+                        ),
+                      const SizedBox(height: 16),
+                      const Text('Data kamu', style: h2),
+                      const Text('Disimpan di HP saja. Salin cadangan sesekali dan simpan di catatan atau email ke diri sendiri.', style: small),
+                      Wrap(spacing: 8, children: [
+                        OutlinedButton(
+                            onPressed: () => salin(() async => toCsv(widget.txs), 'CSV tersalin. Tempel di Sheets atau catatan.'),
+                            child: const Text('Salin CSV')),
+                        OutlinedButton(onPressed: () => salin(Db.exportJson, 'Cadangan tersalin. Simpan baik-baik, Jend.'), child: const Text('Salin cadangan')),
+                        OutlinedButton(onPressed: pulihkan, child: const Text('Pulihkan')),
+                      ]),
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
           JEND_EOF_6
           cat > app/test/mask_test.dart <<'JEND_EOF_7'
           import 'package:flutter_test/flutter_test.dart';
@@ -2342,6 +2549,30 @@ jobs:
               expect(kataTagihan(1, false).contains('Besok'), true);
               expect(kataTagihan(5, false).contains('Siapkan'), true);
               expect(kataTagihan(20, true).contains('Lunas'), true);
+            });
+
+            test('laporan: per kategori, total bulan, CSV', () {
+              Tx x(int a, String c, DateTime d, {String t = ''}) =>
+                  Tx(app: 'wondr', title: t, detail: '', date: d, hasTime: false, amount: a, cat: c);
+              final des = DateTime(2026, 12, 5);
+              final l = [
+                x(-20000, 'Jajan', des),
+                x(-30000, 'Jajan', des),
+                x(-7000, 'Makan', des),
+                x(-200000, 'Pindah', des),
+                x(1000000, 'Transfer', des),
+                x(-5000, 'Makan', DateTime(2026, 11, 5)),
+              ];
+              final r = spendByCat(l, DateTime(2026, 12));
+              expect(r['Jajan'], 50000);
+              expect(r['Makan'], 7000);
+              expect(r.containsKey('Pindah'), false);
+              expect(sumIn(l, DateTime(2026, 12), true), 1000000);
+              expect(sumIn(l, DateTime(2026, 12), false), 57000);
+              expect(bulanSingkat(DateTime(2026, 12)), 'Des');
+              final csv = toCsv([x(-1500, 'Jajan', DateTime(2026, 12, 5, 9, 3), t: 'Kopi, "susu"')]);
+              expect(csv.split('\n')[0], 'tanggal,jam,judul,keterangan,nominal,kategori,aplikasi');
+              expect(csv.split('\n')[1], '2026-12-05,,"Kopi, ""susu""",,-1500,Jajan,wondr');
             });
 
             test('format rupiah dan tanggal', () {
@@ -2872,6 +3103,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.11-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.11 build ${{ github.run_number }}" \
-            --notes "BankRuq: tagihan rutin + pengingat di dashboard"
+          gh release create "v0.12-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.12 build ${{ github.run_number }}" \
+            --notes "BankRuq: laporan bulanan, ekspor CSV, cadangan data"
