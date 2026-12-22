@@ -96,12 +96,15 @@ jobs:
           }
 
           String kataBayarTagihan(String nama) => '$nama lunas bulan ini. Napas lega, Jend!';
+
+          String kataStruk(Tx t, int n) =>
+              'Tercatat: ${t.detail.isEmpty ? t.title : t.detail}, ${rupiah(t.amount)} di ${t.cat}${n > 1 ? ' (+${n - 1} lagi)' : ''}. Sat-set, Jend!';
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.12 jurnal tulisan tangan
+          description: BankRuq v0.13 jurnal tulisan tangan
           publish_to: none
-          version: 0.12.0+12
+          version: 0.13.0+13
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -288,6 +291,85 @@ jobs:
               });
             }
             return best;
+          }
+
+          // ---- struk (bukti transaksi) wondr: satu struk = satu transaksi ----
+          final _rpOnly = RegExp(r'^Rp\.?\s*([\d.]+)(?:,\d{1,2})?$');
+          final _rpTail = RegExp(r'\bRp\.?\s*([\d.]+)(?:,\d{1,2})?\s*$');
+          final _berhasil = RegExp(r'\s*berhasil\s*$', caseSensitive: false);
+          final _jenisKnown = RegExp(r'pembayaran|transfer|pembelian|top.?up|tarik|tagihan|bayar', caseSensitive: false);
+
+          // Null jika bukan struk. Tanggal hilang atau jenis tak dikenal ditandai tidak pasti supaya masuk layar tinjau.
+          // shortcut: hanya diuji pada struk QRIS wondr; struk transfer/tagihan memakai tebakan layout yang sama, kirim contoh jika meleset.
+          List<Tx>? parseReceipt(List<String> rows, {String app = 'wondr'}) {
+            final head = rows.indexWhere((r) => _berhasil.hasMatch(r));
+            if (head < 0 || head > 8) return null;
+            final judul = rows[head].replaceFirst(_berhasil, '').trim();
+            final pen = rows.indexWhere((r) => r.trim().toLowerCase() == 'penerima');
+            final sum = rows.indexWhere((r) => r.trim().toLowerCase().startsWith('sumber dana'));
+            if (judul.isEmpty || (pen < 0 && sum < 0)) return null;
+
+            int? nominal;
+            DateTime? tgl;
+            for (var i = head + 1; i < rows.length && i <= head + 6; i++) {
+              final m = _rpOnly.firstMatch(rows[i].trim());
+              if (nominal == null && m != null) nominal = int.parse(m[1]!.replaceAll('.', ''));
+              final x = tgl == null ? _date(rows[i]) : null;
+              if (x != null) tgl = DateTime(x.d.year, x.d.month, x.d.day);
+            }
+            if (nominal == null || nominal <= 0) return null;
+            final date = tgl ?? DateTime.now();
+            final dateUnsure = tgl == null;
+
+            int? total;
+            for (final r in rows) {
+              if (r.trim().toLowerCase().startsWith('total')) {
+                final m = _rpTail.firstMatch(r);
+                if (m != null) total = int.parse(m[1]!.replaceAll('.', ''));
+              }
+            }
+
+            var detail = '';
+            if (pen >= 0) {
+              final end = sum > pen ? sum : (pen + 3 < rows.length ? pen + 3 : rows.length);
+              final seg = [for (var i = pen + 1; i < end; i++) rows[i].trim()].where((s) => s.isNotEmpty).toList();
+              if (seg.isNotEmpty) {
+                detail = seg[0];
+                if (seg.length > 1) {
+                  // Lokasi boleh ikut; baris berisi nomor rekening (>= 5 digit) dibuang.
+                  final loc = seg[1].split(',').first.trim();
+                  if (loc.isNotEmpty && !RegExp(r'\d{5,}').hasMatch(loc)) detail = '$detail - $loc';
+                }
+              }
+            }
+
+            // Riwayat wondr menulis "Transfer" polos; BI-FAST dst. hanya muncul di baris Biaya.
+            final title = judul.toLowerCase().startsWith('transfer') ? 'Transfer' : judul;
+            final out = [
+              Tx(
+                app: app,
+                title: title,
+                detail: detail,
+                date: date,
+                hasTime: false,
+                amount: -nominal,
+                cat: categorize(title, detail),
+                dateUnsure: dateUnsure,
+                signUnsure: sum < 0 || !_jenisKnown.hasMatch(judul),
+              ),
+            ];
+            if (total != null && total > nominal) {
+              out.add(Tx(
+                  app: app,
+                  title: 'Biaya',
+                  detail: judul.toUpperCase(),
+                  date: date,
+                  hasTime: false,
+                  amount: -(total - nominal),
+                  cat: 'Biaya',
+                  dateUnsure: dateUnsure));
+            }
+            return out;
           }
 
           // ---- kategori ----
@@ -715,7 +797,7 @@ jobs:
 
             static Future<void> del(int id) async => (await d).delete('tx', where: 'id=?', whereArgs: [id]);
 
-            static Future<void> add(Tx t) async => (await d).insert('tx', _map(t));
+            static Future<int> add(Tx t) async => (await d).insert('tx', _map(t));
 
             static Future<void> update(Tx t) async => (await d).update('tx', _map(t), where: 'id=?', whereArgs: [t.id]);
 
@@ -1082,7 +1164,7 @@ jobs:
               super.initState();
               load();
               _ch.setMethodCallHandler((c) async {
-                if (c.method == 'shared') await scan([for (final p in (c.arguments as List)) p as String]);
+                if (c.method == 'shared') await scan([for (final p in (c.arguments as List)) p as String], auto: true);
               });
               initShare();
             }
@@ -1117,7 +1199,7 @@ jobs:
             Future<void> initShare() async {
               try {
                 final l = await _ch.invokeMethod<List<dynamic>>('initial');
-                if (l != null && l.isNotEmpty) await scan(l.cast<String>());
+                if (l != null && l.isNotEmpty) await scan(l.cast<String>(), auto: true);
               } catch (_) {}
             }
 
@@ -1127,7 +1209,8 @@ jobs:
               await scan([for (final f in files) f.path]);
             }
 
-            Future<void> scan(List<String> paths) async {
+            // auto: gambar dari menu Bagikan. Struk yang terbaca yakin langsung disimpan (bisa dibatalkan).
+            Future<void> scan(List<String> paths, {bool auto = false}) async {
               if (busy) return;
               setState(() => busy = true);
               try {
@@ -1135,6 +1218,7 @@ jobs:
                 final imgs = <List<Tx>>[];
                 final raw = StringBuffer();
                 DateTime? carry;
+                var allReceipt = true;
                 for (final f in paths) {
                   final res = await rec.processImage(InputImage.fromFilePath(f));
                   final lns = [
@@ -1144,6 +1228,12 @@ jobs:
                   final rws = toRows(lns);
                   raw.writeln(rws.join('\n'));
                   raw.writeln('-----');
+                  final rc = parseReceipt(rws);
+                  if (rc != null) {
+                    imgs.add(rc);
+                    continue;
+                  }
+                  allReceipt = false;
                   final p = parseRows(rws, carry: carry);
                   carry = p.lastDate ?? carry;
                   imgs.add(p.txs);
@@ -1151,6 +1241,34 @@ jobs:
                 await rec.close();
                 final fresh = await Db.fresh(imgs);
                 if (!mounted) return;
+                if (auto && allReceipt) {
+                  if (fresh.isEmpty) {
+                    say('Struk ini sudah tercatat, Jend. Tenang, tidak dobel.');
+                    return;
+                  }
+                  if (fresh.every((t) => !t.dateUnsure && !t.signUnsure)) {
+                    final ids = <int>[];
+                    for (final t in fresh) {
+                      ids.add(await Db.add(t));
+                    }
+                    load();
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      duration: const Duration(seconds: 8),
+                      content: Text(kataStruk(fresh.first, fresh.length)),
+                      action: SnackBarAction(
+                        label: 'Batalkan',
+                        onPressed: () async {
+                          for (final id in ids) {
+                            await Db.del(id);
+                          }
+                          load();
+                        },
+                      ),
+                    ));
+                    return;
+                  }
+                }
                 final saved = await Navigator.push<int>(
                     context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), paths.length)));
                 if (saved != null) {
@@ -2575,6 +2693,67 @@ jobs:
               expect(csv.split('\n')[1], '2026-12-05,,"Kopi, ""susu""",,-1500,Jajan,wondr');
             });
 
+            test('struk wondr QRIS: satu transaksi, kategori otomatis, tanpa tebakan', () {
+              final t = parseReceipt([
+                'wondr',
+                'by BNI',
+                'Pembayaran QRIS berhasil',
+                'Rp30.000',
+                '22 Des 2026 \u2022 16:46:57 WIB \u2022',
+                'Ref ID: 20261222164650000983',
+                'Penerima',
+                'AYAM GEPREK REMPAH TJS',
+                'SUMEDANG, 45362, ID',
+                'Sumber dana',
+                'MUHAMMAD FARUQ ALGHIFARI',
+                '*******624',
+                'Detail pembayaran',
+                'Nominal Rp30.000',
+                'Total Rp30.000',
+                'Detail merchant',
+                'Merchant ID 000885004638356',
+                'Nama acquirer BCA',
+              ])!;
+              expect(t.length, 1);
+              expect(t[0].title, 'Pembayaran QRIS');
+              expect(t[0].detail, 'AYAM GEPREK REMPAH TJS - SUMEDANG');
+              expect(t[0].amount, -30000);
+              expect(t[0].date, DateTime(2026, 12, 22));
+              expect(t[0].hasTime, false);
+              expect(t[0].cat, 'Makan');
+              expect(t[0].dateUnsure, false);
+              expect(t[0].signUnsure, false);
+            });
+
+            test('struk: bukan struk = null; biaya dipisah; tanggal/jenis tak pasti ditandai', () {
+              expect(parseReceipt(won), isNull);
+              expect(parseReceipt(sea), isNull);
+              final tf = parseReceipt([
+                'Transfer BI-FAST berhasil',
+                'Rp3.500.000',
+                '19 Des 2026',
+                'Penerima',
+                'ERNA X',
+                'SEABANK - 901234567890',
+                'Sumber dana',
+                'A',
+                'Total Rp3.502.500',
+              ])!;
+              expect(tf.length, 2);
+              expect(tf[0].title, 'Transfer');
+              expect(tf[0].detail, 'ERNA X');
+              expect(tf[0].amount, -3500000);
+              expect(tf[0].cat, 'Transfer');
+              expect(tf[1].title, 'Biaya');
+              expect(tf[1].amount, -2500);
+              expect(tf[1].detail, 'TRANSFER BI-FAST');
+              expect(tf[1].cat, 'Biaya');
+              final tanpaTgl = parseReceipt(['Pembayaran QRIS berhasil', 'Rp1.000', 'Penerima', 'X', 'Sumber dana', 'A'])!;
+              expect(tanpaTgl[0].dateUnsure, true);
+              final asing = parseReceipt(['Pencairan berhasil', 'Rp1.000', '19 Des 2026', 'Penerima', 'X', 'Sumber dana', 'A'])!;
+              expect(asing[0].signUnsure, true);
+            });
+
             test('format rupiah dan tanggal', () {
               expect(rupiah(-1500000), 'Rp1.500.000');
               expect(namaBulan(DateTime(2026, 12, 20)), 'Desember 2026');
@@ -3103,6 +3282,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.12-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.12 build ${{ github.run_number }}" \
-            --notes "BankRuq: laporan bulanan, ekspor CSV, cadangan data"
+          gh release create "v0.13-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.13 build ${{ github.run_number }}" \
+            --notes "BankRuq: baca struk wondr, simpan otomatis dari Bagikan"
