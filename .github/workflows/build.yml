@@ -99,12 +99,33 @@ jobs:
 
           String kataStruk(Tx t, int n) =>
               'Tercatat: ${t.detail.isEmpty ? t.title : t.detail}, ${rupiah(t.amount)} di ${t.cat}${n > 1 ? ' (+${n - 1} lagi)' : ''}. Sat-set, Jend!';
+
+          const _tips = [
+            'Tips: sisihkan tabungan di awal bulan, bukan sisa di akhir bulan.',
+            'Tips: tunggu 24 jam sebelum beli barang yang bukan kebutuhan.',
+            'Tips: dana darurat idealnya 3-6 kali pengeluaran bulanan.',
+            'Tips: catat pengeluaran kecil, di situ uang paling sering bocor.',
+            'Tips: bayar tagihan di hari gajian biar nggak lupa dan nggak telat.',
+            'Tips: lunasi utang berbunga paling tinggi lebih dulu.',
+          ];
+
+          String tipUang(int i) => _tips[i % _tips.length];
+
+          List<String> ringkasHarian(int keluarKemarin, List<String> tagihan, List<String> kritis) => [
+                keluarKemarin > 0 ? 'Kemarin kamu keluar ${rupiah(keluarKemarin)}.' : 'Kemarin belum ada pengeluaran tercatat.',
+                for (final t in tagihan) 'Tagihan $t',
+                if (kritis.isNotEmpty) 'Kantong ${kritis.join(', ')} tinggal tipis. Tahan dulu ya.',
+                if (tagihan.isEmpty && kritis.isEmpty) 'Semua aman terkendali. Pertahankan, Jend!',
+              ];
+
+          String kataPeringatan(String a, String nama) =>
+              a == 'jebol' ? 'Batas $nama bulan ini sudah terlewati. Rem dulu ya, Jend.' : 'Sisa $nama kurang dari 20% batas. Tahan dulu belanjanya.';
           JEND_EOF_0
           cat > app/pubspec.yaml <<'JEND_EOF_1'
           name: jend_finance
-          description: BankRuq v0.13 jurnal tulisan tangan
+          description: BankRuq v0.14 jurnal tulisan tangan
           publish_to: none
-          version: 0.13.0+13
+          version: 0.14.0+14
           environment:
             sdk: '>=3.0.0'
           dependencies:
@@ -372,6 +393,16 @@ jobs:
             return out;
           }
 
+          // Peringatan saat pengeluaran baru mendorong kantong melewati ambang (sekali per lintasan, bukan tiap transaksi).
+          // lim/spentAfter/added dalam Rupiah; spentAfter sudah termasuk added.
+          String? alertKantong(int lim, int spentAfter, int added) {
+            final before = lim - (spentAfter - added);
+            final after = lim - spentAfter;
+            if (after < 0 && before >= 0) return 'jebol';
+            if (after >= 0 && after * 5 < lim && before * 5 >= lim) return 'tipis';
+            return null;
+          }
+
           // ---- kategori ----
           const kCats = ['Makan', 'Transport', 'Jajan', 'Tagihan', 'Belanja', 'Utang', 'Transfer', 'Pindah', 'Tunai', 'Biaya', 'Bunga', 'Lainnya'];
           const kBudgetCats = ['Makan', 'Transport', 'Jajan', 'Tagihan', 'Belanja', 'Lainnya'];
@@ -590,7 +621,7 @@ jobs:
 
             static Future<Database> get d async => _d ??= await openDatabase(
                   '${await getDatabasesPath()}/jend.db',
-                  version: 6,
+                  version: 7,
                   onCreate: (db, v) async {
                     await db.execute(
                         'CREATE TABLE tx(id INTEGER PRIMARY KEY AUTOINCREMENT, app TEXT, ts INTEGER, has_time INTEGER, title TEXT, detail TEXT, amount INTEGER, cat TEXT)');
@@ -599,6 +630,7 @@ jobs:
                     await _v4(db);
                     await _v5(db);
                     await _v6(db);
+                    await _v7(db);
                   },
                   onUpgrade: (db, o, n) async {
                     if (o < 2) {
@@ -614,6 +646,7 @@ jobs:
                     if (o < 4) await _v4(db);
                     if (o < 5) await _v5(db);
                     if (o < 6) await _v6(db);
+                    if (o < 7) await _v7(db);
                   },
                 );
 
@@ -650,6 +683,16 @@ jobs:
                 }
               });
             }
+
+            static Future<void> _v7(Database db) async => db.execute('CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)');
+
+            static Future<String?> getKv(String k) async {
+              final r = await (await d).query('kv', where: 'k=?', whereArgs: [k]);
+              return r.isEmpty ? null : r.first['v'] as String?;
+            }
+
+            static Future<void> setKv(String k, String v) async =>
+                (await d).insert('kv', {'k': k, 'v': v}, conflictAlgorithm: ConflictAlgorithm.replace);
 
             static Future<void> _v6(Database db) async =>
                 db.execute('CREATE TABLE bill(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, amount INTEGER, day INTEGER, paid_ym TEXT)');
@@ -1043,7 +1086,12 @@ jobs:
             Widget build(BuildContext context) => SizedBox(
                   height: 14,
                   width: double.infinity,
-                  child: CustomPaint(painter: _BarPainter(frac, color)),
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween<double>(begin: 0, end: frac),
+                    duration: const Duration(milliseconds: 700),
+                    curve: Curves.easeOutCubic,
+                    builder: (_, v, __) => CustomPaint(painter: _BarPainter(v, color)),
+                  ),
                 );
           }
           JEND_EOF_5
@@ -1148,6 +1196,7 @@ jobs:
             List<Wish> wishes = [];
             List<Pot> pots = [];
             List<Bill> bills = [];
+            int sapa = 0;
             String per = 'semua';
             String jenis = 'semua';
             DateTime ref = DateTime(DateTime.now().year, DateTime.now().month);
@@ -1162,7 +1211,7 @@ jobs:
             @override
             void initState() {
               super.initState();
-              load();
+              load().then((_) => popupHarian());
               _ch.setMethodCallHandler((c) async {
                 if (c.method == 'shared') await scan([for (final p in (c.arguments as List)) p as String], auto: true);
               });
@@ -1190,6 +1239,59 @@ jobs:
                   pots = po;
                   bills = bi;
                 });
+              }
+            }
+
+            Future<void> popup(String emoji, String judul, String isi) => showDialog<void>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: Text('$emoji $judul'),
+                    content: Text(isi),
+                    actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Oke, Jend!'))],
+                  ),
+                );
+
+            // Sekali sehari saat aplikasi dibuka: ringkasan singkat.
+            Future<void> popupHarian() async {
+              if (!mounted || (txs.isEmpty && bills.isEmpty)) return;
+              final now = DateTime.now();
+              final hari = '${ym(now)}-${now.day}';
+              if (await Db.getKv('popup') == hari) return;
+              await Db.setKv('popup', hari);
+              final k = now.subtract(const Duration(days: 1));
+              final keluar = txs
+                  .where((t) => isExpense(t) && t.date.year == k.year && t.date.month == k.month && t.date.day == k.day)
+                  .fold<int>(0, (a, t) => a - t.amount);
+              final cur = DateTime(now.year, now.month);
+              final tagihan = [
+                for (final b in bills)
+                  if (b.paidYm != ym(now) && billDays(b, now) <= 3) '${b.name}: ${kataTagihan(billDays(b, now), false)}'
+              ];
+              final kritis = [for (final c in kantongCats) if (budgets.containsKey(c) && fracOf(c, cur) < 0.2) nm(c)];
+              if (!mounted) return;
+              await showDialog<void>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: Text(sapaan(now)),
+                  content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    for (final b in ringkasHarian(keluar, tagihan, kritis)) Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: Text(b)),
+                  ]),
+                  actions: [FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Siap, Jend!'))],
+                ),
+              );
+            }
+
+            // Setelah transaksi tersimpan: beri tahu kalau sebuah kantong baru saja menipis atau jebol.
+            Future<void> cekKantong(List<Tx> saved) async {
+              final now = DateTime.now();
+              final cur = DateTime(now.year, now.month);
+              bool ikut(Tx t) => t.amount < 0 && sameMonth(t.date, cur) && budgets.containsKey(t.cat);
+              for (final c in {for (final t in saved) if (ikut(t)) t.cat}) {
+                final added = saved.where((t) => ikut(t) && t.cat == c).fold<int>(0, (a, t) => a - t.amount);
+                final a = alertKantong(budgets[c]!, spentIn(txs, c, cur), added);
+                if (a == null || !mounted) continue;
+                HapticFeedback.heavyImpact();
+                await popup(a == 'jebol' ? '\u{1F6A8}' : '\u26A0\uFE0F', a == 'jebol' ? 'Kantong ${nm(c)} jebol!' : 'Kantong ${nm(c)} menipis', kataPeringatan(a, nm(c)));
               }
             }
 
@@ -1251,7 +1353,7 @@ jobs:
                     for (final t in fresh) {
                       ids.add(await Db.add(t));
                     }
-                    load();
+                    await load();
                     if (!mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                       duration: const Duration(seconds: 8),
@@ -1266,14 +1368,16 @@ jobs:
                         },
                       ),
                     ));
+                    await cekKantong(fresh);
                     return;
                   }
                 }
                 final saved = await Navigator.push<int>(
                     context, MaterialPageRoute(builder: (_) => Review(fresh, raw.toString(), paths.length)));
                 if (saved != null) {
-                  load();
+                  await load();
                   say(kataSimpan(saved));
+                  await cekKantong(fresh.where((t) => t.pick).toList());
                 }
               } finally {
                 if (mounted) setState(() => busy = false);
@@ -1465,7 +1569,16 @@ jobs:
                       IconButton(onPressed: bukaLaporan, tooltip: 'Laporan', icon: const Icon(Icons.bar_chart)),
                     ]),
                     const SizedBox(height: 4),
-                    Text(sapaan(now), style: small.copyWith(color: ink)),
+                    InkWell(
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => sapa++);
+                      },
+                      child: Row(children: [
+                        Expanded(child: Text(sapa == 0 ? sapaan(now) : tipUang(sapa - 1), style: small.copyWith(color: ink))),
+                        const Icon(Icons.auto_awesome, size: 16),
+                      ]),
+                    ),
                     const SizedBox(height: 8),
                     JCard(
                       tilt: 0.004,
@@ -1698,10 +1811,16 @@ jobs:
             Future<void> setor(Wish w) async {
               final n = await tanyaNominal('Setor ke ${w.name}');
               if (n <= 0) return;
+              final penuh = w.target > 0 && w.saved < w.target && w.saved + n >= w.target;
               w.saved += n;
               await Db.updateWish(w);
               load();
-              say(kataSetor(w.name));
+              HapticFeedback.lightImpact();
+              if (penuh) {
+                popup('\u{1F3AF}', 'Target tercapai!', 'Tabungan ${w.name} sudah penuh. Centang "tercapai" kalau sudah kamu wujudkan.');
+              } else {
+                say(kataSetor(w.name));
+              }
             }
 
             Widget impian() => Paper(
@@ -1734,10 +1853,16 @@ jobs:
                                   activeColor: hijau,
                                   side: const BorderSide(color: ink, width: 2),
                                   onChanged: (v) async {
-                                    wishes[i].done = v ?? false;
-                                    await Db.updateWish(wishes[i]);
+                                    final w = wishes[i];
+                                    w.done = v ?? false;
+                                    await Db.updateWish(w);
                                     load();
-                                    say(kataTercapai(wishes[i].done));
+                                    HapticFeedback.mediumImpact();
+                                    if (w.done) {
+                                      popup('\u{1F389}', 'Impian tercapai!', '${w.name} dicoret dari daftar. Kamu hebat, Jend!');
+                                    } else {
+                                      say(kataTercapai(false));
+                                    }
                                   },
                                 ),
                                 Expanded(
@@ -1816,10 +1941,17 @@ jobs:
             Future<void> cicil(Debt d) async {
               final n = await tanyaNominal(d.owe ? 'Bayar ke ${d.who}' : 'Diterima dari ${d.who}');
               if (n <= 0) return;
+              final lunas = d.paid < d.total && d.paid + n >= d.total;
               d.paid += n;
               await Db.updateDebt(d);
               load();
-              say(kataBayar(d.owe));
+              HapticFeedback.lightImpact();
+              if (lunas) {
+                popup('\u{1F44F}', d.owe ? 'Utang lunas!' : 'Piutang lunas!',
+                    d.owe ? 'Utang ke ${d.who} beres. Napas lega, Jend!' : '${d.who} sudah melunasi semuanya.');
+              } else {
+                say(kataBayar(d.owe));
+              }
             }
 
             List<Widget> debtSection(String judul, bool owe) {
@@ -2116,9 +2248,20 @@ jobs:
                         key: ValueKey(l[i].id),
                         background: Container(color: const Color(0xFFFFCDD2)),
                         onDismissed: (_) {
-                          final id = l[i].id!;
+                          final t = l[i];
+                          final id = t.id!;
                           setState(() => txs.removeWhere((x) => x.id == id));
                           Db.del(id);
+                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content: const Text('Transaksi dihapus.'),
+                            action: SnackBarAction(
+                              label: 'Urungkan',
+                              onPressed: () async {
+                                await Db.add(t);
+                                load();
+                              },
+                            ),
+                          ));
                         },
                         child: JCard(
                           tilt: i.isEven ? 0.003 : -0.003,
@@ -2754,6 +2897,23 @@ jobs:
               expect(asing[0].signUnsure, true);
             });
 
+            test('peringatan kantong: sekali per lintasan', () {
+              expect(alertKantong(100000, 85000, 10000), 'tipis');
+              expect(alertKantong(100000, 105000, 10000), 'jebol');
+              expect(alertKantong(100000, 50000, 10000), isNull);
+              expect(alertKantong(100000, 90000, 5000), isNull);
+              expect(alertKantong(100000, 120000, 5000), isNull);
+              expect(alertKantong(100000, 100000, 10000), isNull);
+            });
+
+            test('ringkasan harian dan tips', () {
+              expect(ringkasHarian(0, [], []).length, 2);
+              expect(ringkasHarian(0, [], [])[0].contains('belum ada'), true);
+              expect(ringkasHarian(50000, ['Listrik: Besok jatuh tempo.'], ['Makan']).length, 3);
+              expect(ringkasHarian(50000, [], [])[0], 'Kemarin kamu keluar Rp50.000.');
+              expect(tipUang(0), tipUang(6));
+            });
+
             test('format rupiah dan tanggal', () {
               expect(rupiah(-1500000), 'Rp1.500.000');
               expect(namaBulan(DateTime(2026, 12, 20)), 'Desember 2026');
@@ -3282,6 +3442,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v0.13-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
-            --title "BankRuq v0.13 build ${{ github.run_number }}" \
-            --notes "BankRuq: baca struk wondr, simpan otomatis dari Bagikan"
+          gh release create "v0.14-${{ github.run_number }}" app/build/app/outputs/flutter-apk/app-release.apk \
+            --title "BankRuq v0.14 build ${{ github.run_number }}" \
+            --notes "BankRuq: popup harian, peringatan kantong, perayaan, urungkan hapus, bar beranimasi"
